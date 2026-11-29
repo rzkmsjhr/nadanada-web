@@ -50,7 +50,7 @@ export function getR2Config() {
   const accessKeyId = String(process.env.R2_ACCESS_KEY_ID || '').trim();
   const secretAccessKey = String(process.env.R2_SECRET_ACCESS_KEY || '').trim();
   const publicUrl = String(process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
-  const maxBytes = Math.max(50, parseInt(process.env.R2_MAX_CACHE_MB || '8500', 10) || 8500) * 1024 * 1024;
+  const maxBytes = Math.max(50, parseInt(process.env.R2_MAX_CACHE_MB || '4000', 10) || 4000) * 1024 * 1024;
   return { endpoint, bucket, accessKeyId, secretAccessKey, publicUrl, maxBytes };
 }
 
@@ -67,6 +67,27 @@ export function getR2ObjectKey(trackId) {
 export function getR2PublicUrl(trackId) {
   const { publicUrl } = getR2Config();
   return `${publicUrl}/${getR2ObjectKey(trackId)}`;
+}
+
+export function buildSignedR2GetRequest(trackId, { range = null } = {}) {
+  const cfg = getR2Config();
+  const objectKey = getR2ObjectKey(trackId);
+  const url = `${cfg.endpoint}/${cfg.bucket}/${objectKey}`;
+  const extraHeaders = {};
+  if (range) extraHeaders.Range = range;
+  const headers = signR2Request({
+    method: 'GET',
+    url,
+    headers: extraHeaders,
+    accessKeyId: cfg.accessKeyId,
+    secretAccessKey: cfg.secretAccessKey,
+  });
+  return { url, headers, objectKey };
+}
+
+export function markR2TrackMissing(trackId) {
+  if (!trackId) return;
+  setKnownCache(trackId, false);
 }
 
 function setKnownCache(trackId, exists) {

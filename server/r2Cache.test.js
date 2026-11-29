@@ -9,6 +9,8 @@ import {
     isR2Enabled,
     getR2ObjectKey,
     getR2PublicUrl,
+    buildSignedR2GetRequest,
+    markR2TrackMissing,
     signR2Request,
     hasKnownR2Track,
     checkR2ObjectExists,
@@ -154,12 +156,25 @@ test('r2Cache uploads, checks HEAD, signs requests, and prunes oldest objects ab
         process.env.R2_ACCESS_KEY_ID = 'ak-test';
         process.env.R2_SECRET_ACCESS_KEY = 'sk-test';
         process.env.R2_PUBLIC_URL = 'https://cdn.example.com';
+
+        delete process.env.R2_MAX_CACHE_MB;
+        assert.equal(getR2Config().maxBytes, 4000 * 1024 * 1024);
+
         process.env.R2_MAX_CACHE_MB = '1';
 
         assert.equal(isR2Enabled(), true);
         assert.equal(getR2Config().maxBytes, 50 * 1024 * 1024);
         assert.equal(getR2ObjectKey('track:123'), 'hifi/track123.flac');
         assert.equal(getR2PublicUrl('track:123'), 'https://cdn.example.com/hifi/track123.flac');
+
+        const signedGet = buildSignedR2GetRequest('track:123');
+        assert.equal(signedGet.url, `http://127.0.0.1:${port}/test-bucket/hifi/track123.flac`);
+        assert.equal(signedGet.objectKey, 'hifi/track123.flac');
+        assert.match(signedGet.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=ak-test\//);
+
+        const signedRangeGet = buildSignedR2GetRequest('track:123', { range: 'bytes=1024-' });
+        assert.equal(signedRangeGet.headers.Range, 'bytes=1024-');
+        assert.match(signedRangeGet.headers.Authorization, /SignedHeaders=.*range.*/);
 
         const missingBefore = await checkR2ObjectExists('track:123');
         assert.equal(missingBefore, false);
@@ -171,6 +186,9 @@ test('r2Cache uploads, checks HEAD, signs requests, and prunes oldest objects ab
 
         const existsAfter = await checkR2ObjectExists('track:123');
         assert.equal(existsAfter, true);
+
+        markR2TrackMissing('track:123');
+        assert.equal(hasKnownR2Track('track:123'), false);
 
         await pruneR2BucketIfNeeded({ force: true, protectedKey: 'hifi/track123.flac' });
 

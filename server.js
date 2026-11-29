@@ -27,6 +27,7 @@ import {
   handleHifiStream,
   ensureCachedFlac,
   serveFileWithRange,
+  scheduleStartupCacheMaintenance,
 } from './server/hifi.js';
 import { CHROME_130_UA, fetchWithTimeout } from './server/http.js';
 import { detectVisitorRegion } from './server/visitorGeo.js';
@@ -801,6 +802,7 @@ if (fs.existsSync(distDir)) {
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const httpServer = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
+  scheduleStartupCacheMaintenance();
 });
 
 let drainForceTimer = null;

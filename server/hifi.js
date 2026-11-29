@@ -9,7 +9,9 @@ import {
   isR2Enabled,
   hasKnownR2Track,
   checkR2ObjectExists,
-  getR2PublicUrl,
+  buildSignedR2GetRequest,
+  markR2TrackMissing,
+  pruneR2BucketIfNeeded,
   enqueueR2Upload,
   isFileProtectedByR2,
   setR2BackgroundDeferCheck,
@@ -40,8 +42,10 @@ const MIN_VALID_FLAC_BYTES = 250_000;
 const HIFI_CACHE_DIR = process.env.HIFI_CACHE_DIR
   ? path.resolve(process.env.HIFI_CACHE_DIR)
   : path.resolve(__dirname, '..', '.hifi_cache');
-const MAX_HIFI_CACHE_BYTES =
-  Math.max(50, parseInt(process.env.MAX_HIFI_CACHE_MB || '200', 10) || 200) * 1024 * 1024;
+const DEFAULT_MAX_HIFI_CACHE_MB = 22528;
+const MIN_FREE_DISK_BYTES = 512 * 1024 * 1024;
+const TOUCH_MTIME_INTERVAL_MS = 5 * 60 * 1000;
+const RESOLVED_TRACKS_FILE = path.join(HIFI_CACHE_DIR, 'resolved-tracks.json');
 const DIRECT_URL_FILE = path.join(HIFI_CACHE_DIR, 'direct-urls.json');
 const DIRECT_URL_TTL_MS = 15 * 60 * 1000;
 const DIRECT_URL_CACHE_MAX = 2000;
@@ -74,6 +78,54 @@ try {
   fs.mkdirSync(HIFI_CACHE_DIR, { recursive: true });
   pruneStalePartFiles();
 } catch {}
+
+function computeMaxHifiCacheBytes(cacheDir) {
+  const explicitMb = process.env.MAX_HIFI_CACHE_MB;
+  if (explicitMb !== undefined && String(explicitMb).trim() !== '') {
+    return Math.max(50, parseInt(explicitMb, 10) || DEFAULT_MAX_HIFI_CACHE_MB) * 1024 * 1024;
+  }
+  const desiredBytes = DEFAULT_MAX_HIFI_CACHE_MB * 1024 * 1024;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const stats = fs.statfsSync(cacheDir);
+      const blockSize = Number(stats.frsize || stats.bsize || 0);
+      const totalBlocks = Number(stats.blocks || 0);
+      const availBlocks = Number(stats.bavail ?? stats.bfree ?? 0);
+      if (blockSize > 0 && totalBlocks > 0) {
+        const totalBytes = totalBlocks * blockSize;
+        const availBytes = availBlocks * blockSize;
+        let existingCacheBytes = 0;
+        try {
+          for (const name of fs.readdirSync(cacheDir)) {
+            if (!name.endsWith('.flac') && !name.endsWith('.part')) continue;
+            try {
+              existingCacheBytes += fs.statSync(path.join(cacheDir, name)).size;
+            } catch {}
+          }
+        } catch {}
+        const maxByRatio = Math.floor(totalBytes * 0.95);
+        const maxWithHeadroom = Math.max(200 * 1024 * 1024, availBytes + existingCacheBytes - MIN_FREE_DISK_BYTES);
+        const capped = Math.min(desiredBytes, maxByRatio, maxWithHeadroom);
+        return Math.max(200 * 1024 * 1024, capped);
+      }
+    }
+  } catch {}
+  return desiredBytes;
+}
+
+const MAX_HIFI_CACHE_BYTES = computeMaxHifiCacheBytes(HIFI_CACHE_DIR);
+
+function touchCachedFileMtime(filePath) {
+  if (!filePath) return;
+  fs.promises
+    .stat(filePath)
+    .then((st) => {
+      if (Date.now() - st.mtimeMs < TOUCH_MTIME_INTERVAL_MS) return;
+      const now = new Date();
+      return fs.promises.utimes(filePath, now, now);
+    })
+    .catch(() => {});
+}
 
 const directUrlCache = new Map();
 const failureCooldownMap = new Map();
@@ -163,10 +215,41 @@ function getResolvedCache(key) {
   return resolvedTrackCache.get(key) || null;
 }
 
+let persistResolvedTimer = null;
+function schedulePersistResolvedTracks() {
+  if (persistResolvedTimer) return;
+  persistResolvedTimer = setTimeout(() => {
+    persistResolvedTimer = null;
+    const obj = {};
+    for (const [k, info] of resolvedTrackCache.entries()) {
+      if (info?.hifi_id) obj[k] = info;
+    }
+    const tmp = `${RESOLVED_TRACKS_FILE}.${process.pid}.tmp`;
+    fs.promises
+      .writeFile(tmp, JSON.stringify(obj))
+      .then(() => fs.promises.rename(tmp, RESOLVED_TRACKS_FILE))
+      .catch(() => {});
+  }, 500);
+  persistResolvedTimer.unref?.();
+}
+
+function loadResolvedTracksFromDisk() {
+  try {
+    if (!fs.existsSync(RESOLVED_TRACKS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(RESOLVED_TRACKS_FILE, 'utf8'));
+    for (const [k, info] of Object.entries(raw || {})) {
+      if (info?.hifi_id && !resolvedTrackCache.has(k)) {
+        setBoundedMapEntry(resolvedTrackCache, k, info, RESOLVED_CACHE_MAX);
+      }
+    }
+  } catch {}
+}
+
 function setResolvedCache(key, info) {
   if (!key) return;
   unmatchedTrackCache.delete(key);
   setBoundedMapEntry(resolvedTrackCache, key, info, RESOLVED_CACHE_MAX);
+  schedulePersistResolvedTracks();
 }
 
 function loadDirectUrlsFromDisk() {
@@ -271,6 +354,18 @@ async function pruneHifiCache(protectedFilePath) {
 }
 
 loadDirectUrlsFromDisk();
+loadResolvedTracksFromDisk();
+
+export function scheduleStartupCacheMaintenance() {
+  const timer = setTimeout(() => {
+    pruneHifiCache(null).catch(() => {});
+    if (isR2Enabled()) {
+      pruneR2BucketIfNeeded({ force: false }).catch(() => {});
+    }
+  }, 15_000);
+  timer.unref?.();
+  return timer;
+}
 
 const PUBLIC_OCTETS = [
   1, 8, 12, 14, 15, 23, 24, 27, 31, 36, 37, 39, 41, 42, 43, 45, 46, 47, 49, 50,
@@ -982,33 +1077,39 @@ export async function resolveHifiTrack({
           return { matched: false, transient: false, reason: 'Cached unmatched track' };
         }
         const cached = getResolvedCache(cacheKey);
-        if (cached && hasPlayableBacking(cached.hifi_id)) {
-          const needsAlbumUpgrade = !cached.resolvedWithAlbum && Boolean(targetAlbum);
-          if (!needsAlbumUpgrade) {
-            const r2Ready =
-              isR2Enabled() &&
-              (hasKnownR2Track(cached.hifi_id) ||
-                (resolveMode === 'play' && (await checkR2ObjectExists(cached.hifi_id))));
-            const isCachedOnDisk = isValidCachedFlacFile(getCacheFilePath(cached.hifi_id));
-            if (resolveMode === 'play' && !r2Ready && !isCachedOnDisk && !activeCoordinators.has(cached.hifi_id)) {
-              startProgressiveDownload(cached.hifi_id);
+        if (cached) {
+          const isCachedOnDisk = isValidCachedFlacFile(getCacheFilePath(cached.hifi_id));
+          const r2Ready =
+            !isCachedOnDisk &&
+            isR2Enabled() &&
+            (hasKnownR2Track(cached.hifi_id) || (await checkR2ObjectExists(cached.hifi_id)));
+          if (isCachedOnDisk || r2Ready || hasPlayableBacking(cached.hifi_id)) {
+            const needsAlbumUpgrade = !cached.resolvedWithAlbum && Boolean(targetAlbum);
+            if (!needsAlbumUpgrade) {
+              if (resolveMode === 'play' && !isCachedOnDisk && !activeCoordinators.has(cached.hifi_id)) {
+                if (r2Ready) {
+                  startProgressiveDownload(cached.hifi_id, { fromR2: true });
+                } else {
+                  startProgressiveDownload(cached.hifi_id);
+                }
+              }
+              return {
+                matched: true,
+                transient: false,
+                hifi_id: cached.hifi_id,
+                stream_url: `/hifi/stream?id=${encodeURIComponent(cached.hifi_id)}`,
+                title: cached.title,
+                artist: cached.artist,
+                album: targetAlbum || null,
+                duration: cached.duration,
+                source: cached.source,
+                match_score: cached.matchScore,
+                is_cached: Boolean(isCachedOnDisk || r2Ready),
+                resolved_with_album: cached.resolvedWithAlbum,
+              };
             }
-            return {
-              matched: true,
-              transient: false,
-              hifi_id: cached.hifi_id,
-              stream_url: `/hifi/stream?id=${encodeURIComponent(cached.hifi_id)}`,
-              title: cached.title,
-              artist: cached.artist,
-              album: targetAlbum || null,
-              duration: cached.duration,
-              source: cached.source,
-              match_score: cached.matchScore,
-              is_cached: Boolean(r2Ready || isCachedOnDisk),
-              resolved_with_album: cached.resolvedWithAlbum,
-            };
+            if (!fallbackCached) fallbackCached = cached;
           }
-          if (!fallbackCached) fallbackCached = cached;
         }
       }
     }
@@ -1022,9 +1123,30 @@ export async function resolveHifiTrack({
     let hadTransientError = false;
 
     const tryVerifyCandidate = async (cand, directUrl, source, score) => {
+      const isCachedOnDisk = isValidCachedFlacFile(getCacheFilePath(cand.id));
+      if (isCachedOnDisk) {
+        return {
+          matched: true,
+          transient: false,
+          hifi_id: cand.id,
+          stream_url: `/hifi/stream?id=${encodeURIComponent(cand.id)}`,
+          title: cand.title,
+          artist: cand.artist,
+          album: targetAlbum || null,
+          duration: cand.duration || targetDur,
+          source,
+          match_score: score,
+          is_cached: true,
+          resolved_with_album: Boolean(targetAlbum),
+        };
+      }
+
       if (isR2Enabled()) {
         const inR2 = hasKnownR2Track(cand.id) || (await checkR2ObjectExists(cand.id));
         if (inR2) {
+          if (resolveMode === 'play' && !activeCoordinators.has(cand.id)) {
+            startProgressiveDownload(cand.id, { fromR2: true });
+          }
           return {
             matched: true,
             transient: false,
@@ -1066,7 +1188,6 @@ export async function resolveHifiTrack({
 
       // mode === 'play': warm progressive download coordinator and verify real fLaC bytes
       if (directUrl) setDirectUrl(cand.id, directUrl);
-      const isCachedOnDisk = isValidCachedFlacFile(getCacheFilePath(cand.id));
       const coord = startProgressiveDownload(cand.id);
       if (coord) {
         try {
@@ -1465,14 +1586,15 @@ async function finalizePartFile(coord) {
     await fs.promises.rename(coord.partPath, coord.finalFilePath);
     finishReady();
     await pruneHifiCache(coord.finalFilePath);
-    if (isR2Enabled()) {
+    if (!coord.fromR2 && isR2Enabled() && !hasKnownR2Track(coord.trackId)) {
       enqueueR2Upload(coord.trackId, coord.finalFilePath).catch(() => {});
     }
     return coord.finalFilePath;
   } catch (err) {
     if (err?.code === 'ENOENT' && fs.existsSync(coord.finalFilePath)) {
       finishReady();
-      if (isR2Enabled()) {
+      await pruneHifiCache(coord.finalFilePath);
+      if (!coord.fromR2 && isR2Enabled() && !hasKnownR2Track(coord.trackId)) {
         enqueueR2Upload(coord.trackId, coord.finalFilePath).catch(() => {});
       }
       return coord.finalFilePath;
@@ -1486,7 +1608,7 @@ async function finalizePartFile(coord) {
   }
 }
 
-function startProgressiveDownload(trackId) {
+function startProgressiveDownload(trackId, { fromR2 = false } = {}) {
   const cachedPath = getCacheFilePath(trackId);
   if (fs.existsSync(cachedPath) && isValidCachedFlacFile(cachedPath)) {
     return null;
@@ -1495,11 +1617,15 @@ function startProgressiveDownload(trackId) {
     return activeCoordinators.get(trackId);
   }
 
-  let upstreamUrl;
-  try {
-    upstreamUrl = getUpstreamUrl(trackId);
-  } catch (err) {
-    return null;
+  let upstreamUrl = null;
+  if (fromR2) {
+    if (!isR2Enabled()) return null;
+  } else {
+    try {
+      upstreamUrl = getUpstreamUrl(trackId);
+    } catch (err) {
+      return null;
+    }
   }
 
   const emitter = new EventEmitter();
@@ -1508,6 +1634,7 @@ function startProgressiveDownload(trackId) {
   const partPath = `${cachedPath}.${process.pid}.${Date.now()}.part`;
   const coord = {
     trackId,
+    fromR2: Boolean(fromR2),
     partPath,
     finalFilePath: cachedPath,
     downloadedBytes: 0,
@@ -1557,17 +1684,27 @@ function startProgressiveDownload(trackId) {
         for (let attempt = 1; attempt <= maxConnectAttempts; attempt++) {
           connectTimer = setTimeout(() => controller.abort(), 15_000);
           try {
-            const reqHeaders = { 'User-Agent': CHROME_130_UA, Accept: '*/*' };
-            if (isRangeResume) {
+            let fetchUrl = upstreamUrl;
+            let reqHeaders = { 'User-Agent': CHROME_130_UA, Accept: '*/*' };
+            if (coord.fromR2) {
+              const signed = buildSignedR2GetRequest(trackId, {
+                range: isRangeResume ? `bytes=${coord.downloadedBytes}-` : null,
+              });
+              fetchUrl = signed.url;
+              reqHeaders = signed.headers;
+            } else if (isRangeResume) {
               reqHeaders.Range = `bytes=${coord.downloadedBytes}-`;
             }
-            res = await fetch(upstreamUrl, {
+            res = await fetch(fetchUrl, {
               headers: reqHeaders,
               signal: controller.signal,
             });
             clearTimeout(connectTimer);
             connectTimer = null;
             if (res.ok) break;
+            if (coord.fromR2 && !isRangeResume && res.status === 404) {
+              break;
+            }
             if ((res.status === 429 || res.status >= 500) && attempt < maxConnectAttempts) {
               try { await res.body?.cancel?.(); } catch {}
               await new Promise((r) => setTimeout(r, 450));
@@ -1589,12 +1726,18 @@ function startProgressiveDownload(trackId) {
           if (isRangeResume && resumeAttempt < MAX_UPSTREAM_RANGE_RESUMES && !controller.signal.aborted) {
             continue;
           }
-          setBoundedMapEntry(failureCooldownMap, trackId, Date.now() + 5_000, COOLDOWN_MAP_MAX);
+          if (!coord.fromR2) {
+            setBoundedMapEntry(failureCooldownMap, trackId, Date.now() + 5_000, COOLDOWN_MAP_MAX);
+          }
           throw Object.assign(lastErr || new Error('Upstream connection failed'), { statusCode: 503 });
         }
 
         if (!res.ok) {
           try { await res.body?.cancel?.(); } catch {}
+          if (coord.fromR2 && !isRangeResume && res.status === 404) {
+            markR2TrackMissing(trackId);
+            throw Object.assign(new Error('Object not found in R2'), { statusCode: 404, r2Missing: true });
+          }
           if (isRangeResume && res.status === 416 && coord.totalLen > 0 && coord.downloadedBytes >= coord.totalLen) {
             completedCleanly = true;
             break;
@@ -1603,13 +1746,15 @@ function startProgressiveDownload(trackId) {
             continue;
           }
           const msg = `HTTP ${res.status}`;
-          setBoundedMapEntry(
-            failureCooldownMap,
-            trackId,
-            Date.now() + (res.status === 429 ? 120_000 : 5_000),
-            COOLDOWN_MAP_MAX
-          );
-          if (res.status === 403 || res.status === 410) directUrlCache.delete(trackId);
+          if (!coord.fromR2) {
+            setBoundedMapEntry(
+              failureCooldownMap,
+              trackId,
+              Date.now() + (res.status === 429 ? 120_000 : 5_000),
+              COOLDOWN_MAP_MAX
+            );
+            if (res.status === 403 || res.status === 410) directUrlCache.delete(trackId);
+          }
           throw Object.assign(new Error(msg), { statusCode: 503 });
         }
 
@@ -1793,6 +1938,7 @@ function startProgressiveDownload(trackId) {
       coord.isFailed = true;
       coord.statusCode = err.statusCode || 503;
       coord.errorMsg = err.message || 'Hi-Fi stream download failed';
+      coord.r2Missing = Boolean(err.r2Missing);
       coord.emitter.emit('update');
       if (activeCoordinators.get(trackId) === coord) {
         activeCoordinators.delete(trackId);
@@ -1815,7 +1961,12 @@ function startProgressiveDownload(trackId) {
 function waitForCoordinatorBytes(coord, minBytes, timeoutMs = 15_000) {
   return new Promise((resolve, reject) => {
     if (coord.isFailed) {
-      reject(Object.assign(new Error(coord.errorMsg || 'Upstream failed'), { statusCode: coord.statusCode || 503 }));
+      reject(
+        Object.assign(new Error(coord.errorMsg || 'Upstream failed'), {
+          statusCode: coord.statusCode || 503,
+          r2Missing: Boolean(coord.r2Missing),
+        })
+      );
       return;
     }
     if (coord.downloadedBytes >= minBytes || coord.isDone) {
@@ -1835,7 +1986,12 @@ function waitForCoordinatorBytes(coord, minBytes, timeoutMs = 15_000) {
     const onUpdate = () => {
       if (coord.isFailed) {
         cleanup();
-        reject(Object.assign(new Error(coord.errorMsg || 'Upstream failed'), { statusCode: coord.statusCode || 503 }));
+        reject(
+          Object.assign(new Error(coord.errorMsg || 'Upstream failed'), {
+            statusCode: coord.statusCode || 503,
+            r2Missing: Boolean(coord.r2Missing),
+          })
+        );
       } else if (coord.downloadedBytes >= minBytes || coord.isDone) {
         cleanup();
         resolve();
@@ -2206,27 +2362,51 @@ export async function ensureCachedFlac(trackId, skipCooldown = false) {
     throw Object.assign(new Error('Blacklisted track mismatch'), { statusCode: 404 });
   }
 
-  const filePath = getCacheFilePath(trackId);
+  const keyStr = String(trackId);
+  const filePath = getCacheFilePath(keyStr);
   if (fs.existsSync(filePath)) {
-    if (isValidCachedFlacFile(filePath)) return filePath;
+    if (isValidCachedFlacFile(filePath)) {
+      touchCachedFileMtime(filePath);
+      return filePath;
+    }
     try { fs.unlinkSync(filePath); } catch {}
   }
 
+  if (isR2Enabled()) {
+    const existsInR2 = hasKnownR2Track(keyStr) || (await checkR2ObjectExists(keyStr));
+    if (existsInR2) {
+      const r2Coord = startProgressiveDownload(keyStr, { fromR2: true });
+      if (r2Coord) {
+        try {
+          return await r2Coord.promise;
+        } catch (err) {
+          if (!err?.r2Missing) throw err;
+        }
+      } else if (fs.existsSync(filePath) && isValidCachedFlacFile(filePath)) {
+        touchCachedFileMtime(filePath);
+        return filePath;
+      }
+    }
+  }
+
   if (!skipCooldown) {
-    const until = failureCooldownMap.get(trackId) || 0;
+    const until = failureCooldownMap.get(keyStr) || 0;
     if (Date.now() < until) {
       throw Object.assign(new Error('Upstream track in cooldown'), { statusCode: 503 });
     }
-    const lastReq = rateLimitMap.get(trackId) || 0;
-    if (Date.now() - lastReq < 2500 && !activeCoordinators.has(trackId)) {
+    const lastReq = rateLimitMap.get(keyStr) || 0;
+    if (Date.now() - lastReq < 2500 && !activeCoordinators.has(keyStr)) {
       throw Object.assign(new Error('Track rate-limited'), { statusCode: 429 });
     }
-    setBoundedMapEntry(rateLimitMap, trackId, Date.now(), RATE_LIMIT_MAP_MAX);
+    setBoundedMapEntry(rateLimitMap, keyStr, Date.now(), RATE_LIMIT_MAP_MAX);
   }
 
-  const coord = startProgressiveDownload(trackId);
+  const coord = startProgressiveDownload(keyStr);
   if (!coord) {
-    if (fs.existsSync(filePath) && isValidCachedFlacFile(filePath)) return filePath;
+    if (fs.existsSync(filePath) && isValidCachedFlacFile(filePath)) {
+      touchCachedFileMtime(filePath);
+      return filePath;
+    }
     throw Object.assign(new Error('Expired CDN link for cached track; re-resolve required'), {
       statusCode: 503,
     });
@@ -2245,16 +2425,16 @@ export async function handleHifiStream(req, res) {
   lastStreamStartAt = Date.now();
 
   try {
-    if (isR2Enabled() && hasKnownR2Track(trackId)) {
-      res.setHeader('Cache-Control', 'no-store');
-      return res.redirect(302, getR2PublicUrl(trackId));
-    }
-
     const filePath = getCacheFilePath(trackId);
     if (fs.existsSync(filePath)) {
       if (isValidCachedFlacFile(filePath)) {
+        touchCachedFileMtime(filePath);
         if (isR2Enabled() && !hasKnownR2Track(trackId)) {
-          enqueueR2Upload(trackId, filePath).catch(() => {});
+          checkR2ObjectExists(trackId)
+            .then((exists) => {
+              if (!exists) return enqueueR2Upload(trackId, filePath);
+            })
+            .catch(() => {});
         }
         serveFileWithRange(req, res, filePath, 'audio/flac');
         return;
@@ -2270,13 +2450,23 @@ export async function handleHifiStream(req, res) {
       }
       coord = null;
     }
+
     if (!coord && isR2Enabled()) {
-      const existsInR2 = await checkR2ObjectExists(trackId);
+      const existsInR2 = hasKnownR2Track(trackId) || (await checkR2ObjectExists(trackId));
       if (existsInR2) {
-        res.setHeader('Cache-Control', 'no-store');
-        return res.redirect(302, getR2PublicUrl(trackId));
+        coord = startProgressiveDownload(trackId, { fromR2: true });
       }
     }
+
+    if (coord) {
+      try {
+        await waitForCoordinatorBytes(coord, 16384, 15_000);
+      } catch (waitErr) {
+        if (!waitErr?.r2Missing) throw waitErr;
+        coord = null;
+      }
+    }
+
     if (!coord) {
       const skipCooldown = Boolean(req.query.retry);
       if (!skipCooldown) {
@@ -2292,10 +2482,10 @@ export async function handleHifiStream(req, res) {
       }
       getUpstreamUrl(trackId);
       coord = startProgressiveDownload(trackId);
+      await waitForCoordinatorBytes(coord, 16384, 15_000);
     }
 
     // Wait only for the 16KB FLAC header before opening the audio stream
-    await waitForCoordinatorBytes(coord, 16384, 15_000);
     if (coord.filePath && fs.existsSync(coord.filePath)) {
       serveFileWithRange(req, res, coord.filePath, 'audio/flac');
       return;
