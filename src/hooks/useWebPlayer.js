@@ -31,6 +31,8 @@ import {
   evaluateAudioWatchdog,
   evaluateYouTubeWatchdog,
   evaluateRecoveryTimeout,
+  SEEK_RECOVERY_TIMEOUT_MS,
+  isAudioRecoveryComplete,
 } from '../utils/playbackWatchdog';
 import {
   computeCrossfadeVolumes,
@@ -913,12 +915,15 @@ export function useWebPlayer({
           positionSecs: pos,
         })
       ) {
-        if (currentSong._manualHifiRetry) {
-          failedHifiIdsRef.current.delete(String(currentSong.id));
-          hifiRetryRef.current.delete(String(currentSong.id));
-          hifiRetryRef.current.delete(`fb:${currentSong.id}`);
-        }
-        isRecoveringRef.current = pos > 0;
+        clearRecoveryTimers();
+        failedHifiIdsRef.current.delete(String(currentSong.id));
+        if (currentSong.hifi_id) failedHifiIdsRef.current.delete(String(currentSong.hifi_id));
+        hifiRetryRef.current.delete(String(currentSong.id));
+        if (currentSong.hifi_id) hifiRetryRef.current.delete(String(currentSong.hifi_id));
+        hifiRetryRef.current.delete(`fb:${currentSong.id}`);
+        stallTrackerRef.current = null;
+        if (pos > 0) setRecoveringState(true);
+        setIsBuffering(true);
         try { yt?.stopVideo?.(); } catch {}
         updateDeckSong(curDeck, {
           ...deckSong,
@@ -944,6 +949,7 @@ export function useWebPlayer({
     currentSong?._recoveryNonce,
     isHifiEnabled,
     clearRecoveryTimers,
+    setRecoveringState,
     maybeWrapHiddenSongFallback,
   ]);
 
@@ -1013,7 +1019,15 @@ export function useWebPlayer({
 
           // While recovering/seeking back to resume position, preserve currentTimeRef instead of overwriting with 0
           if (isRecoveringRef.current) {
-            if (time > 0.25 && (!s._seekOnLoad || Math.abs(time - s._seekOnLoad) <= 3)) {
+            if (
+              isAudioRecoveryComplete({
+                time,
+                seekOnLoad: s._seekOnLoad || 0,
+                seeking: Boolean(audio.seeking),
+                readyState: audio.readyState,
+                paused: audio.paused,
+              })
+            ) {
               setRecoveringState(false);
               setIsBuffering(false);
             } else {
@@ -1021,6 +1035,7 @@ export function useWebPlayer({
                 isRecovering: true,
                 recoveringSinceMs: recoveringSinceRef.current,
                 nowMs,
+                timeoutMs: s._seekOnLoad > 0 ? SEEK_RECOVERY_TIMEOUT_MS : RECOVERY_STALL_TIMEOUT_MS,
               });
               if (timedOut && !isOfflineRef.current && !recoveryTimersRef.current.has(String(s.id))) {
                 setRecoveringState(false);
@@ -1038,6 +1053,8 @@ export function useWebPlayer({
             duration: dur,
             paused: audio.paused,
             seekOnLoad: s._seekOnLoad || 0,
+            seeking: Boolean(audio.seeking),
+            readyState: audio.readyState,
             nowMs,
             tracker: stallTrackerRef.current,
           });
@@ -1485,7 +1502,7 @@ export function useWebPlayer({
 
       // Decode error (3) is fatal immediately; SRC_NOT_SUPPORTED (4) gets 2 URL-refreshed retries;
       // mid-song network drops/stalls get up to 4 fast staggered retries keeping the current FLAC stream.
-      const isFatal = errorCode === 3 || (errorCode === 4 && attempts >= 2) || (pos < 1.5 && attempts >= 2);
+      const isFatal = errorCode === 3 || (errorCode === 4 && attempts >= 3) || (pos < 1.5 && attempts >= 3);
       const maxAttempts = 4;
 
       if (!isFatal && attempts < maxAttempts && s.stream_url && !failedHifiIdsRef.current.has(idKey)) {
@@ -1505,8 +1522,8 @@ export function useWebPlayer({
           }
 
           let baseStreamUrl = String(s.stream_url || '').replace(/([?&])(retry|t)=[^&]*/g, '').replace(/[?&]+$/, '');
-          // On attempt 0 reconnect immediately to the active FLAC endpoint; re-resolve upstream only on attempt 1+ or error 4
-          if (errorCode === 4 || attempts >= 1) {
+          // Only re-resolve upstream on error 4 or later attempts so attempt 0/1 avoids interrupting an active download
+          if (errorCode === 4 || attempts >= 2) {
             try {
               const refreshed = await Promise.race([
                 resolveHifiForTrack(s, {

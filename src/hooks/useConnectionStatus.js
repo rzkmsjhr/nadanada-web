@@ -24,7 +24,7 @@ export function useConnectionStatus() {
     };
   }, []);
 
-  const checkHealth = useCallback(async () => {
+  const checkHealth = useCallback(async ({ silent = false } = {}) => {
     if (probingRef.current) return false;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       if (mountedRef.current) setStatus(CONNECTION_STATUS.OFFLINE);
@@ -32,7 +32,7 @@ export function useConnectionStatus() {
     }
 
     probingRef.current = true;
-    if (mountedRef.current) setStatus(CONNECTION_STATUS.RECONNECTING);
+    if (!silent && mountedRef.current) setStatus(CONNECTION_STATUS.RECONNECTING);
     try {
       const ok = await probeServerHealth();
       if (mountedRef.current) {
@@ -69,7 +69,7 @@ export function useConnectionStatus() {
   }, [status, checkHealth]);
 
   const reportNetworkFailure = useCallback(() => {
-    checkHealth();
+    checkHealth({ silent: true });
   }, [checkHealth]);
 
   const reportNetworkSuccess = useCallback(() => {

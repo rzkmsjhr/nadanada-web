@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
   AUDIO_STALL_TIMEOUT_MS,
+  SEEK_STALL_TIMEOUT_MS,
   RECOVERY_STALL_TIMEOUT_MS,
+  SEEK_RECOVERY_TIMEOUT_MS,
   NEAR_END_STALL_TIMEOUT_MS,
   YT_END_OVERSHOOT_GRACE_MS,
   YT_NEAR_END_STALL_TIMEOUT_MS,
@@ -11,6 +13,7 @@ import {
   evaluateAudioWatchdog,
   evaluateYouTubeWatchdog,
   evaluateRecoveryTimeout,
+  isAudioRecoveryComplete,
 } from '../src/utils/playbackWatchdog.js';
 
 test('evaluateAudioWatchdog resets retry budget on healthy progress and detects throttled or near-end stalls', () => {
@@ -182,10 +185,90 @@ test('evaluateYouTubeWatchdog detects ended state, near-end freeze, wall-clock o
 
 test('evaluateRecoveryTimeout bounds stuck audio recovery attempts cleanly', () => {
   assert.equal(RECOVERY_STALL_TIMEOUT_MS, 10000);
+  assert.equal(SEEK_RECOVERY_TIMEOUT_MS, 18000);
   assert.equal(evaluateRecoveryTimeout({ isRecovering: false, recoveringSinceMs: 1000, nowMs: 50000 }), false);
   assert.equal(evaluateRecoveryTimeout({ isRecovering: true, recoveringSinceMs: 1000, nowMs: 10000 }), false);
   assert.equal(
     evaluateRecoveryTimeout({ isRecovering: true, recoveringSinceMs: 1000, nowMs: 1000 + RECOVERY_STALL_TIMEOUT_MS }),
     true
   );
+  assert.equal(
+    evaluateRecoveryTimeout({
+      isRecovering: true,
+      recoveringSinceMs: 1000,
+      nowMs: 1000 + RECOVERY_STALL_TIMEOUT_MS,
+      timeoutMs: SEEK_RECOVERY_TIMEOUT_MS,
+    }),
+    false
+  );
+  assert.equal(
+    evaluateRecoveryTimeout({
+      isRecovering: true,
+      recoveringSinceMs: 1000,
+      nowMs: 1000 + SEEK_RECOVERY_TIMEOUT_MS,
+      timeoutMs: SEEK_RECOVERY_TIMEOUT_MS,
+    }),
+    true
+  );
+});
+
+test('isAudioRecoveryComplete and evaluateAudioWatchdog tolerate active mid-song Range seeks', () => {
+  assert.equal(SEEK_STALL_TIMEOUT_MS, 12000);
+
+  // Even if audio.currentTime already jumped to seekOnLoad, recovery is NOT complete while seeking or readyState < 3
+  assert.equal(
+    isAudioRecoveryComplete({ time: 45, seekOnLoad: 45, seeking: true, readyState: 2, paused: false }),
+    false
+  );
+  assert.equal(
+    isAudioRecoveryComplete({ time: 45, seekOnLoad: 45, seeking: false, readyState: 2, paused: false }),
+    false
+  );
+  assert.equal(
+    isAudioRecoveryComplete({ time: 45, seekOnLoad: 45, seeking: false, readyState: 3, paused: true }),
+    false
+  );
+  assert.equal(
+    isAudioRecoveryComplete({ time: 45, seekOnLoad: 45, seeking: false, readyState: 3, paused: false }),
+    true
+  );
+
+  // Mid-song seek still fetching Range bytes must NOT abort at 5s; only at SEEK_STALL_TIMEOUT_MS (12s)
+  const key = 't-seek:/hifi/stream?id=1&retry=manual';
+  let wd = evaluateAudioWatchdog({
+    key,
+    time: 45,
+    duration: 240,
+    paused: false,
+    seekOnLoad: 45,
+    seeking: true,
+    readyState: 1,
+    nowMs: 1000,
+    tracker: null,
+  });
+  wd = evaluateAudioWatchdog({
+    key,
+    time: 45,
+    duration: 240,
+    paused: false,
+    seekOnLoad: 45,
+    seeking: true,
+    readyState: 1,
+    nowMs: 1000 + AUDIO_STALL_TIMEOUT_MS,
+    tracker: wd.nextTracker,
+  });
+  assert.equal(wd.action, 'none');
+
+  wd = evaluateAudioWatchdog({
+    key,
+    time: 45,
+    duration: 240,
+    paused: false,
+    seekOnLoad: 45,
+    seeking: true,
+    readyState: 1,
+    nowMs: 1000 + SEEK_STALL_TIMEOUT_MS,
+    tracker: wd.nextTracker,
+  });
+  assert.equal(wd.action, 'recover');
 });

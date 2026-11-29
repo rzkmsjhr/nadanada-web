@@ -188,7 +188,7 @@ export default function App() {
   const [nameModal, setNameModal] = useState(null);
   const [confirmModal, setConfirmModal] = useState(null);
   const [addToPlaylistTrack, setAddToPlaylistTrack] = useState(null);
-  const [showArtworkModal, setShowArtworkModal] = useState(false);
+  const [artworkModalMode, setArtworkModalMode] = useState(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [importUrl, setImportUrl] = useState('');
   const [isImportingPlaylist, setIsImportingPlaylist] = useState(false);
@@ -1672,7 +1672,6 @@ export default function App() {
               ...s,
               _userForcedYoutube: nextForceYt,
               _hifiFailed: false,
-              ...(nextForceYt ? {} : { _hifiChecked: false }),
             }
           : s
       )
@@ -1695,14 +1694,25 @@ export default function App() {
       .then((resolved) => {
         if (hifiRetryReqIdRef.current !== reqId) return;
         if (resolved?.stream_url) {
+          const baseUrl = String(resolved.stream_url)
+            .replace(/([?&])(retry|t)=[^&]*/g, '')
+            .replace(/[?&]+$/, '');
+          const sep = baseUrl.includes('?') ? '&' : '?';
+          const retryStreamUrl = `${baseUrl}${sep}retry=manual&t=${Date.now()}`;
           handleSongHifiResolved({
             ...targetSong,
             ...resolved,
+            stream_url: retryStreamUrl,
+            _hifiChecked: true,
             _userForcedYoutube: false,
             _hifiFailed: false,
             _manualHifiRetry: true,
+            _recoveryNonce: Date.now(),
           });
-          showToast('Switched to Hi-Fi FLAC', { duration: 3800, tone: 'success' });
+          showToast(resolved.is_cached ? 'Switched to Hi-Fi FLAC' : 'Switching to Hi-Fi FLAC...', {
+            duration: 3800,
+            tone: 'success',
+          });
         } else {
           showToast(
             resolved?._hifiTransient
@@ -1752,7 +1762,7 @@ export default function App() {
       confirmModal ||
       addToPlaylistTrack ||
       showImportModal ||
-      showArtworkModal
+      artworkModalMode
   );
 
   const hasOpenModal = Boolean(hasBlockingModal || (videoModalTrack && !isVideoMinimized));
@@ -1785,7 +1795,7 @@ export default function App() {
       setNameModal(null);
       setConfirmModal(null);
       setAddToPlaylistTrack(null);
-      setShowArtworkModal(false);
+      setArtworkModalMode(null);
       if (!isImportingPlaylist) setShowImportModal(false);
       if (showSearch) {
         handleCloseSearch();
@@ -2084,7 +2094,8 @@ export default function App() {
           albumInfo={albumInfo}
           visualizerMode={visualizerMode}
           onChangeVisualizerMode={setVisualizerMode}
-          onOpenArtwork={() => setShowArtworkModal(true)}
+          onOpenArtwork={() => setArtworkModalMode('song')}
+          onOpenArtistArtwork={() => setArtworkModalMode('artist')}
           onTogglePlay={handleMainTogglePlay}
           isLiked={library.isLiked}
           onToggleLike={(track) => {
@@ -2417,10 +2428,23 @@ export default function App() {
       />
 
       <ArtworkModal
-        isOpen={showArtworkModal}
-        song={currentSong}
-        albumInfo={albumInfo}
-        onClose={() => setShowArtworkModal(false)}
+        isOpen={Boolean(artworkModalMode)}
+        song={artworkModalMode === 'song' ? currentSong : null}
+        albumInfo={artworkModalMode === 'song' ? albumInfo : null}
+        artist={
+          artworkModalMode === 'artist'
+            ? {
+                name: artistPage.artistDetails?.name || artistPage.selectedArtist || 'Artist',
+                subtitle:
+                  artistPage.artistDetails?.monthly_audience ||
+                  artistPage.artistDetails?.subscribers ||
+                  'Artist',
+                avatar: artistPage.artistDetails?.avatar || null,
+                background_image: artistPage.artistDetails?.background_image || null,
+              }
+            : null
+        }
+        onClose={() => setArtworkModalMode(null)}
       />
 
       {toastState.message && (

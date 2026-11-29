@@ -18,6 +18,7 @@ export default function MetadataPane({
   visualizerMode,
   onChangeVisualizerMode,
   onOpenArtwork,
+  onOpenArtistArtwork,
   onTogglePlay,
   isLiked,
   onToggleLike,
@@ -159,29 +160,45 @@ export default function MetadataPane({
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div
-                style={{
-                  width: 46,
-                  height: 46,
-                  borderRadius: '50%',
-                  overflow: 'hidden',
-                  border: '2px solid var(--accent)',
-                  background: 'var(--surface)',
-                  flexShrink: 0,
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-              >
-                {artistDetails?.avatar || artistDetails?.background_image ? (
-                  <img
-                    src={artistDetails.avatar || artistDetails.background_image}
-                    alt={selectedArtist}
-                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                  />
-                ) : (
-                  <Disc size={22} />
-                )}
-              </div>
+              {(() => {
+                const artistImageSrc = artistDetails?.avatar || artistDetails?.background_image || null;
+                const artistDisplayName = artistDetails?.name || selectedArtist;
+                if (artistImageSrc) {
+                  return (
+                    <button
+                      type="button"
+                      className="artist-avatar-btn"
+                      id="artistAvatarBtn"
+                      aria-label={`View ${artistDisplayName} photo`}
+                      title="View full artist photo"
+                      onClick={() => onOpenArtistArtwork?.()}
+                    >
+                      <img
+                        src={artistImageSrc}
+                        alt={artistDisplayName}
+                        style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                      />
+                    </button>
+                  );
+                }
+                return (
+                  <div
+                    style={{
+                      width: 46,
+                      height: 46,
+                      borderRadius: '50%',
+                      overflow: 'hidden',
+                      border: '2px solid var(--accent)',
+                      background: 'var(--surface)',
+                      flexShrink: 0,
+                      display: 'grid',
+                      placeItems: 'center',
+                    }}
+                  >
+                    <Disc size={22} />
+                  </div>
+                );
+              })()}
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div
                   style={{

@@ -399,7 +399,12 @@ function DeckMediaLayer({
       if (targetSeek > 0 && Math.abs((audio.currentTime || 0) - targetSeek) > 1.5) {
         applySeek();
       }
-      if (isActiveDeck) {
+      if (
+        isActiveDeck &&
+        !audio.seeking &&
+        audio.readyState >= 3 &&
+        (targetSeek <= 0 || Math.abs((audio.currentTime || 0) - targetSeek) <= 2.5)
+      ) {
         player.clearRecovering?.(deckIdx);
       }
     };
@@ -442,6 +447,8 @@ function DeckMediaLayer({
   useEffect(() => {
     ytHasStartedRef.current = false;
     if (!hasValidVideo || !isActiveDeck || deckSong?._bgAudioFailed) return undefined;
+    const hiddenNow = isTabHidden();
+    const waitMs = hiddenNow ? 3500 : 9000;
     const timer = setTimeout(() => {
       const liveSong = deckSongRef.current;
       if (
@@ -462,10 +469,13 @@ function DeckMediaLayer({
           resumeSecs = Math.max(resumeSecs, Math.floor(yt.getCurrentTime?.() || resumeSecs));
         }
       } catch {}
+      if (ytState === 1 || (!isTabHidden() && ytState === 3)) {
+        return;
+      }
       if (ytState !== 1) {
         player.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
       }
-    }, 3500);
+    }, waitMs);
     return () => clearTimeout(timer);
   }, [hasValidVideo, isActiveDeck, deckSong?.id, deckSong?._recoveryNonce, deckSong?._bgAudioFailed, deckIdx]);
 
@@ -527,8 +537,11 @@ function DeckMediaLayer({
         }}
         onPlaying={() => {
           if (!deckSong || mode !== 'audio' || !isActiveDeck) return;
+          const audioEl = audioRef.current;
           player.setIsBuffering(false);
-          player.clearRecovering?.(deckIdx);
+          if (audioEl && !audioEl.seeking && audioEl.readyState >= 3) {
+            player.clearRecovering?.(deckIdx);
+          }
         }}
         onStalled={() => {
           if (!deckSong || mode !== 'audio' || !isActiveDeck) return;

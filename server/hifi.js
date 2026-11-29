@@ -1187,6 +1187,10 @@ export async function resolveHifiTrack({
       }
 
       // mode === 'play': warm progressive download coordinator and verify real fLaC bytes
+      if (forceRefresh) {
+        failureCooldownMap.delete(cand.id);
+        rateLimitMap.delete(cand.id);
+      }
       if (directUrl) setDirectUrl(cand.id, directUrl);
       const coord = startProgressiveDownload(cand.id);
       if (coord) {

@@ -1658,6 +1658,32 @@ html[data-theme="dark"] .track-action-menu {
   overflow: hidden;
 }
 
+.artist-avatar-btn {
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid var(--accent);
+  background: var(--surface);
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .artist-avatar-btn:hover {
+    border-color: var(--accent-color);
+    filter: brightness(1.06);
+  }
+}
+
+.artist-avatar-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .vis-switch {
   display: inline-flex;
   border: 1px solid rgba(255, 255, 255, 0.22);

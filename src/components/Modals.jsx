@@ -425,39 +425,59 @@ export function ImportPlaylistModal({
   );
 }
 
-export function ArtworkModal({ isOpen, song, albumInfo, onClose }) {
+export function ArtworkModal({ isOpen, song, albumInfo, artist = null, onClose }) {
   const [srcIdx, setSrcIdx] = useState(0);
 
   const sources = useMemo(() => {
-    const raw = song?.thumbnail;
-    if (!raw) return [];
-    const opt = getOptimizedThumbnail(raw) || raw;
     const list = [];
+    const pushUnique = (u) => {
+      if (u && !list.includes(u)) list.push(u);
+    };
+
+    if (artist) {
+      const rawUrls = [artist.avatar, artist.background_image].filter(Boolean);
+      for (const raw of rawUrls) {
+        const opt = getOptimizedThumbnail(raw);
+        if (opt && opt !== raw) pushUnique(opt);
+        pushUnique(raw);
+      }
+      return list;
+    }
+
+    const raw = song?.thumbnail;
+    if (!raw) return list;
+    const opt = getOptimizedThumbnail(raw) || raw;
     if (raw.includes('i.ytimg.com')) {
       const maxres = raw.replace(/(?:hq|mq|sd|default)\.jpg/i, 'maxresdefault.jpg');
-      if (maxres !== raw) list.push(maxres);
-      list.push(raw);
+      if (maxres !== raw) pushUnique(maxres);
+      pushUnique(raw);
       const hq = raw.replace(/(?:maxresdefault|mqdefault|sddefault|default)\.jpg/i, 'hqdefault.jpg');
-      if (!list.includes(hq)) list.push(hq);
+      pushUnique(hq);
     } else {
-      if (opt) list.push(opt);
-      if (raw !== opt) list.push(raw);
+      if (opt) pushUnique(opt);
+      pushUnique(raw);
     }
     return list;
-  }, [song?.thumbnail]);
+  }, [song?.thumbnail, artist?.avatar, artist?.background_image]);
 
   useEffect(() => {
     setSrcIdx(0);
-  }, [song?.id, song?.thumbnail]);
+  }, [song?.id, song?.thumbnail, artist?.name, artist?.avatar, artist?.background_image]);
 
-  if (!isOpen || !song) return null;
+  if (!isOpen || (!song && !artist)) return null;
 
+  const isArtistMode = Boolean(artist);
   const activeSrc = sources[srcIdx] || null;
-  const artist =
+  const headingText = isArtistMode ? 'Artist Photo' : 'Album Cover';
+  const captionTitle = isArtistMode ? artist.name || 'Artist' : song.title;
+  const artistName =
     albumInfo?.artist ||
-    (song.channel || song.artist || '').replace(/\s*-\s*Topic$/i, '').trim() ||
+    (song?.channel || song?.artist || '').replace(/\s*-\s*Topic$/i, '').trim() ||
     'Unknown Artist';
-  const album = albumInfo?.album || song.album || '';
+  const albumName = albumInfo?.album || song?.album || '';
+  const captionSubtitle = isArtistMode
+    ? artist.subtitle || 'Artist'
+    : `${artistName}${albumName ? ` · ${albumName}` : ''}`;
 
   return (
     <div
@@ -474,7 +494,7 @@ export function ArtworkModal({ isOpen, song, albumInfo, onClose }) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="card-bar">
-          <h2 className="card-bar-title" id="artworkModalHeading">Album Cover</h2>
+          <h2 className="card-bar-title" id="artworkModalHeading">{headingText}</h2>
           <button type="button" className="bar-btn" id="closeArtworkBtn" onClick={onClose}>
             Close
           </button>
@@ -483,7 +503,7 @@ export function ArtworkModal({ isOpen, song, albumInfo, onClose }) {
           {activeSrc ? (
             <img
               src={activeSrc}
-              alt={song.title || 'Album Cover'}
+              alt={captionTitle || headingText}
               onError={() => {
                 if (srcIdx + 1 < sources.length) setSrcIdx((i) => i + 1);
               }}
@@ -522,7 +542,7 @@ export function ArtworkModal({ isOpen, song, albumInfo, onClose }) {
                 textOverflow: 'ellipsis',
               }}
             >
-              {song.title}
+              {captionTitle}
             </div>
             <div
               style={{
@@ -533,8 +553,7 @@ export function ArtworkModal({ isOpen, song, albumInfo, onClose }) {
                 textOverflow: 'ellipsis',
               }}
             >
-              {artist}
-              {album ? ` · ${album}` : ''}
+              {captionSubtitle}
             </div>
           </div>
         </div>

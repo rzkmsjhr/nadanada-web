@@ -3,11 +3,26 @@
  */
 
 export const AUDIO_STALL_TIMEOUT_MS = 5000;
+export const SEEK_STALL_TIMEOUT_MS = 12000;
 export const RECOVERY_STALL_TIMEOUT_MS = 10000;
+export const SEEK_RECOVERY_TIMEOUT_MS = 18000;
 export const NEAR_END_STALL_TIMEOUT_MS = 2500;
 export const YT_END_OVERSHOOT_GRACE_MS = 2500;
 export const YT_NEAR_END_STALL_TIMEOUT_MS = 2000;
 export const YT_HIDDEN_STALL_TIMEOUT_MS = 3500;
+
+export function isAudioRecoveryComplete({
+  time = 0,
+  seekOnLoad = 0,
+  seeking = false,
+  readyState = 4,
+  paused = false,
+} = {}) {
+  if (seeking || paused || readyState < 3) return false;
+  if (!(time > 0.25)) return false;
+  if (seekOnLoad > 0 && Math.abs(time - seekOnLoad) > 3) return false;
+  return true;
+}
 
 export function evaluateRecoveryTimeout({
   isRecovering,
@@ -25,6 +40,8 @@ export function evaluateAudioWatchdog({
   duration,
   paused,
   seekOnLoad = 0,
+  seeking = false,
+  readyState = 4,
   nowMs,
   tracker,
 }) {
@@ -45,7 +62,7 @@ export function evaluateAudioWatchdog({
   }
 
   if (Math.abs(time - tracker.lastTime) >= 0.05) {
-    const resetRetryBudget = time - tracker.lastTime > 0.05 && time > seekOnLoad + 2;
+    const resetRetryBudget = !seeking && readyState >= 3 && time - tracker.lastTime > 0.05 && time > seekOnLoad + 2;
     return {
       action: 'none',
       resetRetryBudget,
@@ -54,6 +71,7 @@ export function evaluateAudioWatchdog({
   }
 
   const stalledMs = Math.max(0, nowMs - tracker.sinceMs);
+  const recoverTimeoutMs = seeking || readyState < 3 ? SEEK_STALL_TIMEOUT_MS : AUDIO_STALL_TIMEOUT_MS;
   if (time >= duration - 1.5) {
     if (stalledMs >= NEAR_END_STALL_TIMEOUT_MS) {
       return {
@@ -62,7 +80,7 @@ export function evaluateAudioWatchdog({
         nextTracker: { key, lastTime: time, sinceMs: nowMs },
       };
     }
-  } else if (stalledMs >= AUDIO_STALL_TIMEOUT_MS) {
+  } else if (stalledMs >= recoverTimeoutMs) {
     return {
       action: 'recover',
       resetRetryBudget: false,
