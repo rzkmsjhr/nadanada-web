@@ -54,6 +54,7 @@ const RATE_LIMIT_MAP_MAX = 2000;
 const RESOLVED_CACHE_MAX = 5000;
 const UNMATCHED_CACHE_MAX = 5000;
 const UNMATCHED_TTL_MS = 30 * 60 * 1000;
+const UNMATCHED_DEGRADED_TTL_MS = 3 * 60 * 1000;
 const KUWO_ALBUM_CACHE_MAX = 500;
 const KUWO_ALBUM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const CHUNK_IDLE_TIMEOUT_MS = Math.max(200, parseInt(process.env.HIFI_CHUNK_IDLE_TIMEOUT_MS || '12000', 10) || 12000);
@@ -144,12 +145,47 @@ setR2BackgroundDeferCheck(
   () => activeCoordinators.size > 0 || Date.now() - lastStreamStartAt < 3500
 );
 
-// Monochrome outbound pacing & short escalating cooldown (mirrors Tauri instances.rs)
+// Monochrome & Hi.cn outbound pacing and escalating fast-fail circuit breakers
+const MONOCHROME_COOLDOWN_MS = [15_000, 60_000, 120_000];
+const HICN_PLATFORM_COOLDOWN_MS = [60_000, 120_000];
+
 const monochromePoolState = {
   failCount: 0,
   cooldownUntil: 0,
   nextRequestSlot: 0,
 };
+
+const hiCnPlatformState = {
+  kuwo: { failCount: 0, cooldownUntil: 0 },
+  wyy: { failCount: 0, cooldownUntil: 0 },
+};
+
+function getHiCnPlatformState(platform) {
+  const key = String(platform || '').toLowerCase();
+  if (!hiCnPlatformState[key]) {
+    hiCnPlatformState[key] = { failCount: 0, cooldownUntil: 0 };
+  }
+  return hiCnPlatformState[key];
+}
+
+function isHiCnInCooldown(platform) {
+  return Date.now() < getHiCnPlatformState(platform).cooldownUntil;
+}
+
+function recordHiCnSuccess(platform) {
+  const st = getHiCnPlatformState(platform);
+  st.failCount = 0;
+  st.cooldownUntil = 0;
+}
+
+function recordHiCnFailure(platform) {
+  const st = getHiCnPlatformState(platform);
+  st.failCount += 1;
+  if (st.failCount >= 2) {
+    const idx = Math.min(st.failCount - 2, HICN_PLATFORM_COOLDOWN_MS.length - 1);
+    st.cooldownUntil = Date.now() + HICN_PLATFORM_COOLDOWN_MS[idx];
+  }
+}
 
 async function paceMonochromeRequest() {
   const minSpacingMs = 350;
@@ -162,27 +198,44 @@ async function paceMonochromeRequest() {
   }
 }
 
+function isMonochromeInCooldown() {
+  return Date.now() < monochromePoolState.cooldownUntil;
+}
+
 function recordMonochromeSuccess() {
   monochromePoolState.failCount = 0;
   monochromePoolState.cooldownUntil = 0;
 }
 
-function recordMonochromeFailure(isRateLimit = false) {
+function recordMonochromeFailure(_isRateLimit = false) {
   monochromePoolState.failCount += 1;
-  const capped = Math.min(monochromePoolState.failCount, 3);
-  const cooldownMs = (isRateLimit ? 3000 : 2000) * capped;
-  monochromePoolState.cooldownUntil = Date.now() + cooldownMs;
+  const idx = Math.min(monochromePoolState.failCount - 1, MONOCHROME_COOLDOWN_MS.length - 1);
+  monochromePoolState.cooldownUntil = Date.now() + MONOCHROME_COOLDOWN_MS[idx];
 }
 
 async function waitForMonochromeAvailability() {
-  const now = Date.now();
-  if (now >= monochromePoolState.cooldownUntil) return true;
-  const remaining = monochromePoolState.cooldownUntil - now;
-  if (remaining <= 3000) {
-    await new Promise((r) => setTimeout(r, remaining));
-    return true;
+  return !isMonochromeInCooldown();
+}
+
+export function getProviderCircuitState() {
+  return {
+    monochrome: { ...monochromePoolState },
+    kuwo: { ...getHiCnPlatformState('kuwo') },
+    wyy: { ...getHiCnPlatformState('wyy') },
+  };
+}
+
+export function resetProviderCircuitStateForTest() {
+  monochromePoolState.failCount = 0;
+  monochromePoolState.cooldownUntil = 0;
+  monochromePoolState.nextRequestSlot = 0;
+  for (const st of Object.values(hiCnPlatformState)) {
+    st.failCount = 0;
+    st.cooldownUntil = 0;
   }
-  return false;
+  unmatchedTrackCache.clear();
+  resolvedTrackCache.clear();
+  inFlightServerResolves.clear();
 }
 
 function setBoundedMapEntry(map, key, val, maxEntries) {
@@ -197,17 +250,19 @@ function setBoundedMapEntry(map, key, val, maxEntries) {
 
 function getUnmatchedCache(key) {
   if (!key) return false;
-  const ts = unmatchedTrackCache.get(key);
-  if (!ts) return false;
-  if (Date.now() - ts > UNMATCHED_TTL_MS) {
+  const entry = unmatchedTrackCache.get(key);
+  if (!entry) return false;
+  const expiresAt = typeof entry === 'number' ? entry + UNMATCHED_TTL_MS : Number(entry.expiresAt) || 0;
+  if (Date.now() > expiresAt) {
     unmatchedTrackCache.delete(key);
     return false;
   }
   return true;
 }
 
-function markUnmatchedCache(key) {
-  setBoundedMapEntry(unmatchedTrackCache, key, Date.now(), UNMATCHED_CACHE_MAX);
+function markUnmatchedCache(key, ttlMs = UNMATCHED_TTL_MS) {
+  const cleanTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : UNMATCHED_TTL_MS;
+  setBoundedMapEntry(unmatchedTrackCache, key, { expiresAt: Date.now() + cleanTtl }, UNMATCHED_CACHE_MAX);
 }
 
 function getResolvedCache(key) {
@@ -484,75 +539,91 @@ function isValidCachedFlacFile(filePath) {
 export async function searchMonochrome(query, searchType = 'song') {
   const clean = (query || '').trim();
   if (!clean) return [];
+  if (isMonochromeInCooldown()) return [];
   const headers = { 'User-Agent': CHROME_130_UA, Accept: 'application/json' };
 
-  if (searchType === 'album') {
+  try {
+    if (searchType === 'album') {
+      const res = await fetchWithTimeout(
+        `${TRACKS_BASE_URL}/search/releases?q=${encodeURIComponent(clean)}&limit=25`,
+        { headers },
+        2500
+      );
+      if (!res.ok) {
+        recordMonochromeFailure(res.status === 429);
+        throw new Error(`Monochrome releases HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      recordMonochromeSuccess();
+      return (data.releases || [])
+        .map((r) => {
+          const id = r.releaseId || r.id;
+          if (!id) return null;
+          const ch =
+            r.artistNames?.filter(Boolean).join(', ') ||
+            r.artists?.map((a) => a.name || a.displayName).filter(Boolean).join(', ') ||
+            'Unknown Artist';
+          return {
+            id,
+            title: r.title || 'Unknown Album',
+            thumbnail: r.artwork || '',
+            duration: '',
+            channel: ch,
+            is_playlist: true,
+            track_count: r.trackCount ? String(r.trackCount) : null,
+            first_video_id: null,
+            item_type: 'album',
+            stream_url: null,
+            source: 'monochrome',
+            album: null,
+          };
+        })
+        .filter(Boolean);
+    }
+
     const res = await fetchWithTimeout(
-      `${TRACKS_BASE_URL}/search/releases?q=${encodeURIComponent(clean)}&limit=25`,
+      `${TRACKS_BASE_URL}/search/tracks?q=${encodeURIComponent(clean)}&limit=25`,
       { headers },
-      5000
+      2500
     );
-    if (!res.ok) throw new Error(`Monochrome releases HTTP ${res.status}`);
+    if (!res.ok) {
+      recordMonochromeFailure(res.status === 429);
+      throw new Error(`Monochrome tracks HTTP ${res.status}`);
+    }
     const data = await res.json();
-    return (data.releases || [])
-      .map((r) => {
-        const id = r.releaseId || r.id;
+    recordMonochromeSuccess();
+    return (data.tracks || [])
+      .map((t) => {
+        const id = t.trackId || t.id;
         if (!id) return null;
         const ch =
-          r.artistNames?.filter(Boolean).join(', ') ||
-          r.artists?.map((a) => a.name || a.displayName).filter(Boolean).join(', ') ||
+          t.artistNames?.filter(Boolean).join(', ') ||
+          t.artists?.map((a) => a.name || a.displayName).filter(Boolean).join(', ') ||
           'Unknown Artist';
+        const streamTarget = id;
         return {
           id,
-          title: r.title || 'Unknown Album',
-          thumbnail: r.artwork || '',
-          duration: '',
+          title: t.title || 'Unknown Title',
+          thumbnail: t.artwork || t.cover || '',
+          duration: t.duration ? formatDurationMs(t.duration) : '',
           channel: ch,
-          is_playlist: true,
-          track_count: r.trackCount ? String(r.trackCount) : null,
+          is_playlist: false,
+          track_count: null,
           first_video_id: null,
-          item_type: 'album',
-          stream_url: null,
+          item_type: 'song',
+          stream_url: `/hifi/stream?id=${encodeURIComponent(streamTarget)}`,
+          hifi_id: streamTarget,
           source: 'monochrome',
           album: null,
         };
       })
       .filter(Boolean);
+  } catch (err) {
+    if (!String(err?.message || '').startsWith('Monochrome ')) {
+      recordMonochromeFailure(false);
+    }
+    throw err;
   }
-
-  const res = await fetchWithTimeout(
-    `${TRACKS_BASE_URL}/search/tracks?q=${encodeURIComponent(clean)}&limit=25`,
-    { headers },
-    5000
-  );
-  if (!res.ok) throw new Error(`Monochrome tracks HTTP ${res.status}`);
-  const data = await res.json();
-  return (data.tracks || [])
-    .map((t) => {
-      const id = t.trackId || t.id;
-      if (!id) return null;
-      const ch =
-        t.artistNames?.filter(Boolean).join(', ') ||
-        t.artists?.map((a) => a.name || a.displayName).filter(Boolean).join(', ') ||
-        'Unknown Artist';
-      const streamTarget = id;
-      return {
-        id,
-        title: t.title || 'Unknown Title',
-        thumbnail: t.artwork || t.cover || '',
-        duration: t.duration ? formatDurationMs(t.duration) : '',
-        channel: ch,
-        is_playlist: false,
-        track_count: null,
-        first_video_id: null,
-        item_type: 'song',
-        stream_url: `/hifi/stream?id=${encodeURIComponent(streamTarget)}`,
-        hifi_id: streamTarget,
-        source: 'monochrome',
-        album: null,
-      };
-    })
-    .filter(Boolean);
 }
 
 export async function getMonochromeAlbum(releaseId) {
@@ -612,10 +683,20 @@ function hasPlayableBacking(trackId) {
 }
 
 async function searchHiCnPlatform(platform, query, size = 12) {
+  if (isHiCnInCooldown(platform)) {
+    return {
+      ok: false,
+      list: [],
+      error: `${platform} search in cooldown`,
+      skippedByBreaker: true,
+    };
+  }
+
   let lastErr = '';
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  let deterministicCodeFail = false;
+  for (let attempt = 1; attempt <= 2; attempt++) {
     if (attempt > 1) {
-      await new Promise((r) => setTimeout(r, 500 * (attempt - 1)));
+      await new Promise((r) => setTimeout(r, 250));
     }
     try {
       const body = new URLSearchParams({
@@ -627,24 +708,45 @@ async function searchHiCnPlatform(platform, query, size = 12) {
       const res = await fetchWithTimeout(
         KUWO_SEARCH_URL,
         { method: 'POST', headers: makeEphemeralHeaders(), body },
-        6000
+        4000
       );
       if (!res.ok) {
         lastErr = `HTTP ${res.status} from ${platform} search`;
         if (res.status === 429 || res.status >= 500) continue;
-        return { ok: false, list: [], error: lastErr };
+        recordHiCnFailure(platform);
+        return { ok: false, list: [], error: lastErr, skippedByBreaker: false };
       }
       const data = await res.json();
       if (data?.code !== 0) {
         lastErr = `${platform} search error code ${data?.code}: ${data?.msg || ''}`;
+        if (data?.code === -1) {
+          deterministicCodeFail = true;
+          break;
+        }
         continue;
       }
-      return { ok: true, list: data?.data?.list || [], error: null };
+      recordHiCnSuccess(platform);
+      return { ok: true, list: data?.data?.list || [], error: null, skippedByBreaker: false };
     } catch (err) {
       lastErr = err?.message || `Network error querying ${platform} search`;
     }
   }
-  return { ok: false, list: [], error: lastErr || `${platform} search failed` };
+  recordHiCnFailure(platform);
+  if (deterministicCodeFail) {
+    // Immediate 1-shot code=-1 already tripped or counted toward circuit breaker without 1.5s retry sleep
+    return {
+      ok: false,
+      list: [],
+      error: lastErr || `${platform} search failed`,
+      skippedByBreaker: isHiCnInCooldown(platform),
+    };
+  }
+  return {
+    ok: false,
+    list: [],
+    error: lastErr || `${platform} search failed`,
+    skippedByBreaker: false,
+  };
 }
 
 /**
@@ -955,28 +1057,33 @@ async function probeUpstreamFlacStream(trackId, directUrl = null) {
 
 async function fetchMonochromeRaw(query) {
   const avail = await waitForMonochromeAvailability();
-  if (!avail) return { ok: false, data: null, error: 'Monochrome in cooldown' };
+  if (!avail) return { ok: false, data: null, error: 'Monochrome in cooldown', skippedByBreaker: true };
   await paceMonochromeRequest();
   try {
     const res = await fetchWithTimeout(
       `${TRACKS_BASE_URL}/search?q=${encodeURIComponent(query)}&limit=12`,
       { headers: { 'User-Agent': CHROME_130_UA, Accept: 'application/json' } },
-      5000
+      2500
     );
     if (res.status === 429) {
       recordMonochromeFailure(true);
-      return { ok: false, data: null, error: 'Monochrome HTTP 429' };
+      return { ok: false, data: null, error: 'Monochrome HTTP 429', skippedByBreaker: false };
     }
     if (!res.ok) {
       recordMonochromeFailure(false);
-      return { ok: false, data: null, error: `Monochrome HTTP ${res.status}` };
+      return { ok: false, data: null, error: `Monochrome HTTP ${res.status}`, skippedByBreaker: false };
     }
     const data = await res.json();
     recordMonochromeSuccess();
-    return { ok: true, data, error: null };
+    return { ok: true, data, error: null, skippedByBreaker: false };
   } catch (err) {
     recordMonochromeFailure(false);
-    return { ok: false, data: null, error: err?.message || 'Monochrome search error' };
+    return {
+      ok: false,
+      data: null,
+      error: err?.message || 'Monochrome search error',
+      skippedByBreaker: false,
+    };
   }
 }
 
@@ -1357,9 +1464,11 @@ export async function resolveHifiTrack({
     };
 
     const earlyExitThreshold = targetAlbum ? 200 : 170;
-    const passQueries = queries.slice(0, 4);
+    const passQueries = queries.slice(0, 3);
+    let wyyDegraded = false;
+    let monoDegraded = false;
 
-    // 2. Primary Providers: Kuwo + WYY via flac.music.hi.cn (Pass 1 in parallel, Passes 2..4 up to early-exit threshold)
+    // 2. Primary Providers: Kuwo + WYY via flac.music.hi.cn (Pass 1 in parallel, Passes 2..3 in parallel if needed)
     const kuwoSeen = new Set();
     const wyySeen = new Set();
     const kuwoRawList = [];
@@ -1377,17 +1486,25 @@ export async function resolveHifiTrack({
       if (wyyPass1.ok) {
         anyProviderSucceeded = true;
         collectHiCnRawBatch(wyyPass1.list, wyyRawList, wyySeen);
+      } else {
+        wyyDegraded = true;
       }
 
       let kuwoEval = await evaluateKuwoWithHydration();
 
-      // Finish remaining Kuwo passes (2..4) unless Pass 1 already cleared early-exit threshold
-      for (const q of passQueries.slice(1)) {
-        if (kuwoEval.bestScore >= earlyExitThreshold) break;
-        const res = await searchHiCnPlatform('kuwo', q, 12);
-        if (res.ok) {
-          anyProviderSucceeded = true;
-          collectHiCnRawBatch(res.list, kuwoRawList, kuwoSeen);
+      if (kuwoEval.bestScore < earlyExitThreshold && passQueries.length > 1 && !isHiCnInCooldown('kuwo')) {
+        const extraKuwo = await Promise.all(
+          passQueries.slice(1).map((q) => searchHiCnPlatform('kuwo', q, 12))
+        );
+        let addedKuwo = false;
+        for (const res of extraKuwo) {
+          if (res.ok) {
+            anyProviderSucceeded = true;
+            collectHiCnRawBatch(res.list, kuwoRawList, kuwoSeen);
+            addedKuwo = true;
+          }
+        }
+        if (addedKuwo) {
           kuwoEval = await evaluateKuwoWithHydration();
         }
       }
@@ -1397,13 +1514,26 @@ export async function resolveHifiTrack({
 
       let wyyEval = evaluateHiCnCandidates('wyy', wyyRawList, kuwoRawList);
 
-      // Finish remaining WYY passes (2..4) unless Pass 1 already cleared early-exit threshold
-      for (const q of passQueries.slice(1)) {
-        if (wyyEval.bestScore >= earlyExitThreshold) break;
-        const res = await searchHiCnPlatform('wyy', q, 12);
-        if (res.ok) {
-          anyProviderSucceeded = true;
-          collectHiCnRawBatch(res.list, wyyRawList, wyySeen);
+      if (
+        wyyPass1.ok &&
+        wyyEval.bestScore < earlyExitThreshold &&
+        passQueries.length > 1 &&
+        !isHiCnInCooldown('wyy')
+      ) {
+        const extraWyy = await Promise.all(
+          passQueries.slice(1).map((q) => searchHiCnPlatform('wyy', q, 12))
+        );
+        let addedWyy = false;
+        for (const res of extraWyy) {
+          if (res.ok) {
+            anyProviderSucceeded = true;
+            collectHiCnRawBatch(res.list, wyyRawList, wyySeen);
+            addedWyy = true;
+          } else {
+            wyyDegraded = true;
+          }
+        }
+        if (addedWyy) {
           wyyEval = evaluateHiCnCandidates('wyy', wyyRawList, kuwoRawList);
         }
       }
@@ -1412,7 +1542,7 @@ export async function resolveHifiTrack({
       if (wyyWinner) return wyyWinner;
     }
 
-    // 3. Fallback Provider: Monochrome (up to 3 query passes, early exit >= 170)
+    // 3. Fallback Provider: Monochrome (up to 3 query passes, fast-fail on error or cooldown)
     const monoQueries = [];
     const pushMono = (q) => {
       const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
@@ -1428,7 +1558,10 @@ export async function resolveHifiTrack({
 
     for (const mq of monoQueries.slice(0, 3)) {
       const monoRes = await fetchMonochromeRaw(mq);
-      if (!monoRes.ok || !monoRes.data) continue;
+      if (!monoRes.ok || !monoRes.data) {
+        monoDegraded = true;
+        break;
+      }
       anyProviderSucceeded = true;
 
       const tracks = monoRes.data.tracks || [];
@@ -1508,8 +1641,12 @@ export async function resolveHifiTrack({
 
     // 5. Only cache deterministic no-match when at least one search succeeded and no transient errors happened
     if (anyProviderSucceeded && !hadTransientError) {
-      if (idKey) markUnmatchedCache(idKey);
-      markUnmatchedCache(textKey);
+      const missTtlMs =
+        wyyDegraded || monoDegraded || isHiCnInCooldown('wyy') || isMonochromeInCooldown()
+          ? UNMATCHED_DEGRADED_TTL_MS
+          : UNMATCHED_TTL_MS;
+      if (idKey) markUnmatchedCache(idKey, missTtlMs);
+      markUnmatchedCache(textKey, missTtlMs);
       return { matched: false, transient: false, reason: 'No matching Hi-Fi FLAC track found' };
     }
 
