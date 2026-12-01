@@ -35,6 +35,7 @@ import {
   SEEK_RECOVERY_TIMEOUT_MS,
   isAudioRecoveryComplete,
   classifyAudioEnded,
+  shouldRetryAudioError,
 } from '../utils/playbackWatchdog';
 import {
   computeCrossfadeVolumes,
@@ -448,15 +449,40 @@ export function useWebPlayer({
     setDeckOpacities(newDeck === 0 ? [1, 0] : [0, 1]);
     applyDeckVolume(newDeck, isMutedRef.current ? 0 : masterVolRef.current);
 
+    let syncedTime = 0;
+    let syncedDur = 0;
     if (incoming) {
       justCrossfadedSongIdRef.current = incoming.uid || incoming.id;
+      hifiRetryRef.current.delete(String(incoming.id));
+      hifiRetryRef.current.delete(`fb:${incoming.id}`);
+      syncedDur = parseDurationToSecs(incoming.duration);
       if (getDeckMode(incoming) === 'audio') {
         const newAudio = audioRefs[newDeck]?.current;
-        if (newAudio && newAudio.paused && isPlayingRef.current) {
-          newAudio.play?.().catch((err) => handleAudioPlayRejected(newDeck, err));
+        if (newAudio) {
+          syncedTime = Number.isFinite(newAudio.currentTime) ? newAudio.currentTime : 0;
+          if (Number.isFinite(newAudio.duration) && newAudio.duration > 0) {
+            syncedDur = newAudio.duration;
+          }
+          if (newAudio.paused && isPlayingRef.current) {
+            newAudio.play?.().catch((err) => handleAudioPlayRejected(newDeck, err));
+          }
         }
+      } else {
+        const newYt = ytRefs[newDeck]?.current;
+        try {
+          const ytTime = newYt?.getCurrentTime?.();
+          const ytDur = newYt?.getDuration?.();
+          if (Number.isFinite(ytTime) && ytTime > 0) syncedTime = ytTime;
+          if (Number.isFinite(ytDur) && ytDur > 0) syncedDur = ytDur;
+        } catch {}
       }
     }
+    currentTimeRef.current = syncedTime;
+    durationRef.current = syncedDur;
+    setCurrentTime(syncedTime);
+    setDuration(syncedDur);
+    stallTrackerRef.current = null;
+    ytWatchdogRef.current = null;
     setPlayCount(0);
     hasTriggeredEndCrossfadeRef.current = false;
     onNextRef.current?.({ fromCrossfade: true });
@@ -932,6 +958,7 @@ export function useWebPlayer({
           deckSong,
           isPlaying: isPlayingRef.current,
           positionSecs: pos,
+          isDeckPlayingHiFi: isSongHiFi(deckSong),
         })
       ) {
         clearRecoveryTimers();
@@ -943,6 +970,7 @@ export function useWebPlayer({
         stallTrackerRef.current = null;
         if (pos > 0) setRecoveringState(true);
         setIsBuffering(true);
+        programmaticPauseUntilRef.current = Date.now() + 500;
         try { yt?.stopVideo?.(); } catch {}
         updateDeckSong(curDeck, {
           ...deckSong,
@@ -1461,24 +1489,13 @@ export function useWebPlayer({
         return;
       }
 
-      // Inactive / preload deck failure: degrade only the preload deck without interrupting active playback
+      // Inactive / preload deck failure: abort preload/crossfade cleanly without poisoning the track before active-deck retry runs
       if (deckIdx !== activeDeckRef.current) {
-        const fallbackSong = {
-          ...s,
-          stream_url: null,
-          source: null,
-          _fallbackAudioUrl: null,
-          _hifiFailed: true,
-        };
-        if (audioEl) {
-          try {
-            audioEl.pause();
-            audioEl.removeAttribute('src');
-            audioEl.load();
-          } catch {}
+        if (isCrossfadingRef.current) {
+          finishCrossfade();
+        } else {
+          cancelCrossfade();
         }
-        updateDeckSong(deckIdx, fallbackSong);
-        if (s.stream_url) onSongHifiFailed?.(fallbackSong);
         return;
       }
 
@@ -1551,13 +1568,9 @@ export function useWebPlayer({
 
       const errorCode = audioEl?.error?.code || 0;
       const attempts = hifiRetryRef.current.get(idKey) || 0;
+      const canRetry = shouldRetryAudioError({ errorCode, attempts, pos, maxAttempts: 4 });
 
-      // Decode error (3) is fatal immediately; SRC_NOT_SUPPORTED (4) gets 2 URL-refreshed retries;
-      // mid-song network drops/stalls get up to 4 fast staggered retries keeping the current FLAC stream.
-      const isFatal = errorCode === 3 || (errorCode === 4 && attempts >= 3) || (pos < 1.5 && attempts >= 3);
-      const maxAttempts = 4;
-
-      if (!isFatal && attempts < maxAttempts && s.stream_url && !failedHifiIdsRef.current.has(idKey)) {
+      if (canRetry && s.stream_url && !failedHifiIdsRef.current.has(idKey)) {
         if (recoveryTimersRef.current.has(idKey)) return;
 
         hifiRetryRef.current.set(idKey, attempts + 1);
@@ -1574,8 +1587,10 @@ export function useWebPlayer({
           }
 
           let baseStreamUrl = String(s.stream_url || '').replace(/([?&])(retry|t)=[^&]*/g, '').replace(/[?&]+$/, '');
-          // Only re-resolve upstream on error 4 or later attempts so attempt 0/1 avoids interrupting an active download
-          if (errorCode === 4 || attempts >= 2) {
+          let nextHifiId = deckSongsRef.current[deckIdx]?.hifi_id ?? s.hifi_id;
+          let nextSource = deckSongsRef.current[deckIdx]?.source ?? s.source;
+          // Re-resolve upstream on decode/src errors (3/4) or subsequent network retries so broken CDN links fail over
+          if (errorCode === 3 || errorCode === 4 || attempts >= 1) {
             try {
               const refreshed = await Promise.race([
                 resolveHifiForTrack(s, {
@@ -1584,10 +1599,12 @@ export function useWebPlayer({
                   mode: 'play',
                   albumCacheMap: albumCacheRef.current,
                 }),
-                new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+                new Promise((resolve) => setTimeout(() => resolve(null), 14000)),
               ]);
               if (refreshed?.stream_url) {
                 baseStreamUrl = refreshed.stream_url;
+                if (refreshed.hifi_id) nextHifiId = refreshed.hifi_id;
+                if (refreshed.source) nextSource = refreshed.source;
               }
             } catch {}
           }
@@ -1606,6 +1623,8 @@ export function useWebPlayer({
           updateDeckSong(deckIdx, {
             ...deckSongsRef.current[deckIdx],
             stream_url: retryUrl,
+            hifi_id: nextHifiId,
+            source: nextSource,
             _seekOnLoad: pos,
             _recoveryNonce: Date.now(),
           });
@@ -1640,7 +1659,7 @@ export function useWebPlayer({
       updateDeckSong(deckIdx, deckDowngraded);
       onSongHifiFailed?.(downgraded);
     },
-    [updateDeckSong, onSongHifiFailed, maybeWrapHiddenSongFallback, setRecoveringState]
+    [updateDeckSong, onSongHifiFailed, maybeWrapHiddenSongFallback, setRecoveringState, cancelCrossfade, finishCrossfade]
   );
   handleAudioErrorRef.current = handleAudioError;
 

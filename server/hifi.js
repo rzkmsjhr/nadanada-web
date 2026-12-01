@@ -57,7 +57,7 @@ const UNMATCHED_TTL_MS = 30 * 60 * 1000;
 const KUWO_ALBUM_CACHE_MAX = 500;
 const KUWO_ALBUM_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const CHUNK_IDLE_TIMEOUT_MS = Math.max(200, parseInt(process.env.HIFI_CHUNK_IDLE_TIMEOUT_MS || '12000', 10) || 12000);
-const COORDINATOR_STALL_EVICT_MS = Math.max(500, parseInt(process.env.HIFI_COORDINATOR_STALL_MS || '15000', 10) || 15000);
+const COORDINATOR_STALL_EVICT_MS = Math.max(500, parseInt(process.env.HIFI_COORDINATOR_STALL_MS || '25000', 10) || 25000);
 const MAX_UPSTREAM_RANGE_RESUMES = 3;
 
 function pruneStalePartFiles() {
@@ -1677,6 +1677,8 @@ function startProgressiveDownload(trackId, { fromR2 = false } = {}) {
           throw Object.assign(new Error('Upstream FLAC download timed out'), { statusCode: 504 });
         }
         if (resumeAttempt > 0) {
+          coord.lastDataAt = Date.now();
+          coord.emitter.emit('resume');
           await new Promise((r) => setTimeout(r, 300 * resumeAttempt));
         }
 
@@ -2071,6 +2073,7 @@ function streamCoordinatorToResponse(req, res, coord) {
   let cursor = start;
   let closed = false;
   let waitingListener = null;
+  let resumeListener = null;
   let waitTimer = null;
   let readHandle = null;
   let readerCounted = false;
@@ -2089,21 +2092,33 @@ function streamCoordinatorToResponse(req, res, coord) {
       coord.emitter.off('update', waitingListener);
       waitingListener = null;
     }
+    if (resumeListener) {
+      coord.emitter.off('resume', resumeListener);
+      resumeListener = null;
+    }
   };
 
   const scheduleWaitForUpdate = () => {
     if (closed || waitingListener) return;
+    const armTimer = () => {
+      if (waitTimer) clearTimeout(waitTimer);
+      waitTimer = setTimeout(() => {
+        clearWaitState();
+        detach();
+        if (!stream.destroyed) stream.destroy(Object.assign(new Error('Upstream FLAC coordinator stalled'), { statusCode: 504 }));
+        if (!res.destroyed) res.destroy();
+      }, COORDINATOR_STALL_EVICT_MS);
+    };
     waitingListener = () => {
       clearWaitState();
       pump();
     };
+    resumeListener = () => {
+      if (!closed) armTimer();
+    };
     coord.emitter.once('update', waitingListener);
-    waitTimer = setTimeout(() => {
-      clearWaitState();
-      detach();
-      if (!stream.destroyed) stream.destroy(Object.assign(new Error('Upstream FLAC coordinator stalled'), { statusCode: 504 }));
-      if (!res.destroyed) res.destroy();
-    }, COORDINATOR_STALL_EVICT_MS);
+    coord.emitter.on('resume', resumeListener);
+    armTimer();
   };
 
   const finalizeReader = () => {

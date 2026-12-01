@@ -21,6 +21,16 @@ export function classifyAudioEnded({ currentSrc = '', currentTime = 0, duration 
   return 'ended';
 }
 
+export function shouldRetryAudioError({ errorCode = 0, attempts = 0, pos = 0, maxAttempts = 4 } = {}) {
+  const cap =
+    errorCode === 3
+      ? Math.min(2, maxAttempts)
+      : errorCode === 4 || pos < 1.5
+      ? Math.min(3, maxAttempts)
+      : maxAttempts;
+  return attempts < cap;
+}
+
 export function isAudioRecoveryComplete({
   time = 0,
   seekOnLoad = 0,

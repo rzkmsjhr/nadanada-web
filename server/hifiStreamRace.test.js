@@ -9,6 +9,8 @@ import express from 'express';
 const ENV_KEYS = [
   'HIFI_CACHE_DIR',
   'MAX_HIFI_CACHE_MB',
+  'HIFI_CHUNK_IDLE_TIMEOUT_MS',
+  'HIFI_COORDINATOR_STALL_MS',
   'R2_ENDPOINT',
   'R2_BUCKET',
   'R2_ACCESS_KEY_ID',
@@ -129,6 +131,92 @@ test('concurrent /hifi/stream requests with R2 enabled join active coordinator c
     await Promise.all([
       appServer ? new Promise((r) => appServer.close(r)) : Promise.resolve(),
       new Promise((r) => r2Server.close(r)),
+      new Promise((r) => upstreamServer.close(r)),
+    ]);
+    restoreEnv(savedEnv);
+    try {
+      fs.rmSync(tmpCacheDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test('streamCoordinatorToResponse survives upstream stall + Range resume without dropping active client', async () => {
+  const savedEnv = snapshotEnv();
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-resume-'));
+  const flacPayload = makeValidFlacPayload(0x61, 320 * 1024);
+  const splitOffset = 128 * 1024;
+  let upstreamReqCount = 0;
+
+  const upstreamServer = http.createServer((req, res) => {
+    upstreamReqCount += 1;
+    const rangeHeader = String(req.headers.range || '');
+    if (!rangeHeader) {
+      res.writeHead(200, {
+        'Content-Type': 'audio/flac',
+        'Content-Length': String(flacPayload.length),
+      });
+      res.write(flacPayload.subarray(0, splitOffset));
+      // Deliberately stall longer than HIFI_CHUNK_IDLE_TIMEOUT_MS (300ms) so coordinator triggers Range resume
+      return;
+    }
+
+    const m = /^bytes=(\d+)-/.exec(rangeHeader);
+    const start = m ? parseInt(m[1], 10) : 0;
+    const end = flacPayload.length - 1;
+    res.writeHead(206, {
+      'Content-Type': 'audio/flac',
+      'Content-Range': `bytes ${start}-${end}/${flacPayload.length}`,
+      'Content-Length': String(flacPayload.length - start),
+    });
+    res.end(flacPayload.subarray(start));
+  });
+
+  await new Promise((r) => upstreamServer.listen(0, '127.0.0.1', r));
+  const upstreamPort = upstreamServer.address().port;
+
+  process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.HIFI_CHUNK_IDLE_TIMEOUT_MS = '300';
+  process.env.HIFI_COORDINATOR_STALL_MS = '650';
+  delete process.env.R2_ENDPOINT;
+  delete process.env.R2_BUCKET;
+  delete process.env.R2_ACCESS_KEY_ID;
+  delete process.env.R2_SECRET_ACCESS_KEY;
+  delete process.env.R2_PUBLIC_URL;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = typeof url === 'string' ? url : url?.url || '';
+    if (u.startsWith('https://tracks.monochrome.st/')) {
+      const redirected = u.replace('https://tracks.monochrome.st/', `http://127.0.0.1:${upstreamPort}/`);
+      return origFetch(redirected, opts);
+    }
+    return origFetch(url, opts);
+  };
+
+  let appServer = null;
+  try {
+    const { handleHifiStream } = await import(`./hifi.js?resume=${Date.now()}`);
+    const app = express();
+    app.get('/hifi/stream', handleHifiStream);
+    await new Promise((r) => {
+      appServer = app.listen(0, '127.0.0.1', r);
+    });
+    const appPort = appServer.address().port;
+
+    const res = await origFetch(`http://127.0.0.1:${appPort}/hifi/stream?id=888123456`, {
+      headers: { Range: 'bytes=0-' },
+    });
+    assert.ok(res.status === 200 || res.status === 206, `Expected 200/206, got ${res.status}`);
+    const received = Buffer.from(await res.arrayBuffer());
+    assert.equal(received.length, flacPayload.length);
+    assert.equal(received.subarray(0, 16).equals(flacPayload.subarray(0, 16)), true);
+    assert.equal(received.subarray(splitOffset - 8, splitOffset + 8).equals(flacPayload.subarray(splitOffset - 8, splitOffset + 8)), true);
+    assert.ok(upstreamReqCount >= 2, `Expected upstream Range resume, saw ${upstreamReqCount} request(s)`);
+  } finally {
+    globalThis.fetch = origFetch;
+    upstreamServer.closeAllConnections?.();
+    await Promise.all([
+      appServer ? new Promise((r) => appServer.close(r)) : Promise.resolve(),
       new Promise((r) => upstreamServer.close(r)),
     ]);
     restoreEnv(savedEnv);

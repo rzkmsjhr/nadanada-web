@@ -15,6 +15,7 @@ import {
   evaluateRecoveryTimeout,
   isAudioRecoveryComplete,
   classifyAudioEnded,
+  shouldRetryAudioError,
 } from '../src/utils/playbackWatchdog.js';
 
 test('evaluateAudioWatchdog resets retry budget on healthy progress and detects throttled or near-end stalls', () => {
@@ -319,4 +320,24 @@ test('classifyAudioEnded ignores silent wav unlock pulses and flags premature tr
     }),
     'ended'
   );
+});
+
+test('shouldRetryAudioError allows decode error retries before falling back and preserves attempt caps', () => {
+  // MEDIA_ERR_DECODE (3) retries up to 2 attempts instead of instant zero-retry fallback
+  assert.equal(shouldRetryAudioError({ errorCode: 3, attempts: 0, pos: 14 }), true);
+  assert.equal(shouldRetryAudioError({ errorCode: 3, attempts: 1, pos: 14 }), true);
+  assert.equal(shouldRetryAudioError({ errorCode: 3, attempts: 2, pos: 14 }), false);
+
+  // MEDIA_ERR_SRC_NOT_SUPPORTED (4) retries up to 3 attempts
+  assert.equal(shouldRetryAudioError({ errorCode: 4, attempts: 0, pos: 14 }), true);
+  assert.equal(shouldRetryAudioError({ errorCode: 4, attempts: 2, pos: 14 }), true);
+  assert.equal(shouldRetryAudioError({ errorCode: 4, attempts: 3, pos: 14 }), false);
+
+  // Early stall (pos < 1.5s) caps at 3 attempts
+  assert.equal(shouldRetryAudioError({ errorCode: 2, attempts: 2, pos: 0.5 }), true);
+  assert.equal(shouldRetryAudioError({ errorCode: 2, attempts: 3, pos: 0.5 }), false);
+
+  // Mid-song network error (code 2) retries up to maxAttempts (4)
+  assert.equal(shouldRetryAudioError({ errorCode: 2, attempts: 3, pos: 45, maxAttempts: 4 }), true);
+  assert.equal(shouldRetryAudioError({ errorCode: 2, attempts: 4, pos: 45, maxAttempts: 4 }), false);
 });

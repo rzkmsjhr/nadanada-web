@@ -1675,6 +1675,7 @@ export default function App() {
               ...s,
               _userForcedYoutube: nextForceYt,
               _hifiFailed: false,
+              ...(nextForceYt ? { _manualHifiRetry: false } : {}),
             }
           : s
       )
@@ -1686,7 +1687,11 @@ export default function App() {
     }
 
     const reqId = ++hifiRetryReqIdRef.current;
-    const targetSong = currentSong;
+    const targetSong = {
+      ...currentSong,
+      _userForcedYoutube: false,
+      _hifiFailed: false,
+    };
     showToast('Retrying Hi-Fi FLAC stream...', { persist: true, tone: 'loading' });
     resolveHifiForTrack(targetSong, {
       forceRefresh: true,

@@ -160,4 +160,48 @@ test('shouldApplyLiveHifiSwitch blocks mid-song YouTube->FLAC jumps unless manua
     }),
     false
   );
+
+  // Reloaded forced-YT or failed tracks still keep a persisted stream_url on deckSong while playing on YouTube
+  assert.equal(
+    shouldApplyLiveHifiSwitch({
+      isHifiEnabled: true,
+      currentSong: { ...resolvedSong, _manualHifiRetry: true },
+      deckSong: { id: '1', stream_url: '/hifi/1', _userForcedYoutube: true },
+      isPlaying: true,
+      positionSecs: 16,
+    }),
+    true
+  );
+  assert.equal(
+    shouldApplyLiveHifiSwitch({
+      isHifiEnabled: true,
+      currentSong: { ...resolvedSong, _manualHifiRetry: true },
+      deckSong: { id: '1', stream_url: '/hifi/1', _hifiFailed: true },
+      isPlaying: true,
+      positionSecs: 16,
+    }),
+    true
+  );
+  assert.equal(
+    shouldApplyLiveHifiSwitch({
+      isHifiEnabled: true,
+      currentSong: { ...resolvedSong, _manualHifiRetry: true },
+      deckSong: { id: '1', stream_url: '/hifi/1' },
+      isDeckPlayingHiFi: false,
+      isPlaying: true,
+      positionSecs: 16,
+    }),
+    true
+  );
+  assert.equal(
+    shouldApplyLiveHifiSwitch({
+      isHifiEnabled: true,
+      currentSong: { ...resolvedSong, _manualHifiRetry: true },
+      deckSong: { id: '1', stream_url: '/hifi/1' },
+      isDeckPlayingHiFi: true,
+      isPlaying: true,
+      positionSecs: 16,
+    }),
+    false
+  );
 });

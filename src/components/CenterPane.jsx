@@ -418,7 +418,7 @@ function DeckMediaLayer({
     if (targetSeek > 0) {
       audio.addEventListener('loadedmetadata', handleLoadedMeta, { once: true });
       audio.addEventListener('canplay', handleCanPlaySeek, { once: true });
-      if (!didReload && audio.readyState >= 1) {
+      if (isSameSrc && !didReload && audio.readyState >= 1) {
         handleLoadedMeta();
       } else {
         if (!isActiveDeck) player.applyDeckVolume(deckIdx, 0);
@@ -671,7 +671,10 @@ function DeckMediaLayer({
                   player.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
                   return;
                 }
-                if (!player.isRecoveringRef?.current) {
+                if (
+                  !player.isRecoveringRef?.current &&
+                  Date.now() >= (player.programmaticPauseUntilRef?.current || 0)
+                ) {
                   player.setIsPlaying(false);
                 }
               } else if (e.data === 3) {

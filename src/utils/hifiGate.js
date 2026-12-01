@@ -122,9 +122,14 @@ export function shouldApplyLiveHifiSwitch({
   deckSong,
   isPlaying,
   positionSecs,
+  isDeckPlayingHiFi,
 }) {
   if (!isHifiEnabled || !currentSong?.stream_url || !deckSong) return false;
-  if (deckSong.stream_url || currentSong._userForcedYoutube || currentSong._hifiFailed) {
+  const deckAlreadyPlayingHiFi =
+    typeof isDeckPlayingHiFi === 'boolean'
+      ? isDeckPlayingHiFi
+      : Boolean(deckSong.stream_url && !deckSong._userForcedYoutube && !deckSong._hifiFailed);
+  if (deckAlreadyPlayingHiFi || currentSong._userForcedYoutube || currentSong._hifiFailed) {
     return false;
   }
   if (currentSong._manualHifiRetry) return true;
