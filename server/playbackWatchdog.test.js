@@ -14,6 +14,7 @@ import {
   evaluateYouTubeWatchdog,
   evaluateRecoveryTimeout,
   isAudioRecoveryComplete,
+  classifyAudioEnded,
 } from '../src/utils/playbackWatchdog.js';
 
 test('evaluateAudioWatchdog resets retry budget on healthy progress and detects throttled or near-end stalls', () => {
@@ -271,4 +272,51 @@ test('isAudioRecoveryComplete and evaluateAudioWatchdog tolerate active mid-song
     tracker: wd.nextTracker,
   });
   assert.equal(wd.action, 'recover');
+});
+
+test('classifyAudioEnded ignores silent wav unlock pulses and flags premature truncated EOF', () => {
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA',
+      currentTime: 0,
+      duration: 0.01,
+    }),
+    'ignore'
+  );
+
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'https://example.com/hifi/stream?id=kuwo_123',
+      currentTime: 0,
+      duration: 192,
+    }),
+    'premature_eof'
+  );
+
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'https://example.com/hifi/stream?id=kuwo_123',
+      currentTime: 12,
+      duration: 192,
+    }),
+    'premature_eof'
+  );
+
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'https://example.com/hifi/stream?id=kuwo_123',
+      currentTime: 190,
+      duration: 192,
+    }),
+    'ended'
+  );
+
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'https://example.com/hifi/stream?id=kuwo_123',
+      currentTime: 10,
+      duration: 10,
+    }),
+    'ended'
+  );
 });

@@ -397,7 +397,7 @@ export async function resolveHifiForTrack(
     }
   }
 
-  const dedupeKey = `${idKey || textKey || song.title}|${mode}|${effectiveAlbum || ''}`;
+  const dedupeKey = `${idKey || textKey || song.title}|${mode}|${effectiveAlbum || ''}|${forceRefresh ? '1' : '0'}`;
   if (inFlightResolutions.has(dedupeKey)) {
     return inFlightResolutions.get(dedupeKey);
   }

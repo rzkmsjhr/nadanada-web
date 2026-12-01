@@ -1195,7 +1195,7 @@ export async function resolveHifiTrack({
       const coord = startProgressiveDownload(cand.id);
       if (coord) {
         try {
-          await waitForCoordinatorBytes(coord, 16, 7500);
+          await waitForCoordinatorBytes(coord, 16, 10_000);
         } catch {
           hadTransientError = true;
           return null;
@@ -1356,7 +1356,7 @@ export async function resolveHifiTrack({
       return evalRes;
     };
 
-    const earlyExitThreshold = targetAlbum ? 220 : 170;
+    const earlyExitThreshold = targetAlbum ? 200 : 170;
     const passQueries = queries.slice(0, 4);
 
     // 2. Primary Providers: Kuwo + WYY via flac.music.hi.cn (Pass 1 in parallel, Passes 2..4 up to early-exit threshold)
@@ -2457,7 +2457,13 @@ export async function handleHifiStream(req, res) {
 
     if (!coord && isR2Enabled()) {
       const existsInR2 = hasKnownR2Track(trackId) || (await checkR2ObjectExists(trackId));
-      if (existsInR2) {
+      if (fs.existsSync(filePath) && isValidCachedFlacFile(filePath)) {
+        touchCachedFileMtime(filePath);
+        serveFileWithRange(req, res, filePath, 'audio/flac');
+        return;
+      }
+      coord = activeCoordinators.get(trackId) || null;
+      if (!coord && existsInR2) {
         coord = startProgressiveDownload(trackId, { fromR2: true });
       }
     }
@@ -2472,6 +2478,15 @@ export async function handleHifiStream(req, res) {
     }
 
     if (!coord) {
+      if (fs.existsSync(filePath) && isValidCachedFlacFile(filePath)) {
+        touchCachedFileMtime(filePath);
+        serveFileWithRange(req, res, filePath, 'audio/flac');
+        return;
+      }
+      coord = activeCoordinators.get(trackId) || null;
+    }
+
+    if (!coord) {
       const skipCooldown = Boolean(req.query.retry);
       if (!skipCooldown) {
         const until = failureCooldownMap.get(trackId) || 0;
@@ -2479,7 +2494,7 @@ export async function handleHifiStream(req, res) {
           return res.status(503).json({ error: 'Upstream track in cooldown' });
         }
         const lastReq = rateLimitMap.get(trackId) || 0;
-        if (Date.now() - lastReq < 1500) {
+        if (Date.now() - lastReq < 800) {
           return res.status(429).json({ error: 'Track rate-limited' });
         }
         setBoundedMapEntry(rateLimitMap, trackId, Date.now(), RATE_LIMIT_MAP_MAX);

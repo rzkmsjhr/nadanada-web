@@ -522,6 +522,7 @@ export default function App() {
   );
 
   const connection = useConnectionStatus();
+  const albumCacheForPlayerRef = useRef({});
 
   const player = useWebPlayer({
     currentSong: currentAudioSong,
@@ -532,6 +533,7 @@ export default function App() {
     repeatMode,
     suppressMediaSession: isVideoDockActive,
     isOffline: connection.isOffline,
+    albumCacheRef: albumCacheForPlayerRef,
     onNetworkIssue: connection.reportNetworkFailure,
     onNetworkHealthy: connection.reportNetworkSuccess,
     onNext: advanceToNext,
@@ -800,6 +802,7 @@ export default function App() {
   }, [isVideoDockActive, handleVideoDockSeek, advanceToNext]);
 
   const { albumInfo, albumCache } = useAlbumInfo(activeTrackList, activePlayIndex);
+  albumCacheForPlayerRef.current = albumCache;
   const artistFact = useArtistFact(currentSong, albumInfo);
   const lyrics = useLyrics(currentSong);
   const artistPage = useArtistPage();
@@ -1483,7 +1486,7 @@ export default function App() {
     }
 
     // Search result click: insert only that single track after current track
-    const prepared = prepareTrackThroughGateSync(track, isHifiEnabled);
+    const prepared = prepareTrackThroughGateSync(track, isHifiEnabled, albumCache);
     setQueue((prev) => {
       const existing = prev.findIndex((s) => String(s.id) === String(prepared.id));
       if (existing >= 0) {
@@ -1706,6 +1709,8 @@ export default function App() {
             _hifiChecked: true,
             _userForcedYoutube: false,
             _hifiFailed: false,
+            _hifiGateTimedOut: false,
+            _hifiTransient: false,
             _manualHifiRetry: true,
             _recoveryNonce: Date.now(),
           });
@@ -2067,7 +2072,8 @@ export default function App() {
           onDownloadTrack={handleDownloadTrack}
           onAddToPlaylist={(track) => setAddToPlaylistTrack(track)}
           onQueueTrack={(track) => {
-            const prepared = prepareTrackThroughGateSync(track, isHifiEnabled);
+            if (queue.length === 0) player.unlockAudioDecks?.();
+            const prepared = prepareTrackThroughGateSync(track, isHifiEnabled, albumCache);
             let added = true;
             setQueue((prev) => {
               if (prev.some((s) => String(s.id) === String(prepared.id))) {

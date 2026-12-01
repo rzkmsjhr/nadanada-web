@@ -55,6 +55,8 @@ function applyHifiToTrack(track, hifi) {
       album: sanitizeTrackAlbum(track.album, { ...track, source, hifi_id: hifi.hifi_id }) || null,
       _hifiFailed: false,
       _hifiChecked: true,
+      _hifiGateTimedOut: false,
+      _hifiTransient: false,
       _hifiVersion: HIFI_MATCHER_VERSION,
       _resolvedWithAlbum: Boolean(hifi._resolvedWithAlbum),
     };
@@ -85,6 +87,9 @@ function applyHifiToTrack(track, hifi) {
 
 function shouldApplyResult(existing, hifi) {
   if (!existing || hifi?._hifiTransient) return false;
+  if (!existing.stream_url && Boolean(hifi?.stream_url) && Boolean(existing._hifiGateTimedOut || existing._hifiTransient)) {
+    return true;
+  }
   if (existing._hifiVersion !== HIFI_MATCHER_VERSION || !existing._hifiChecked) return true;
   if (existing._resolvedWithAlbum === false && hifi?._resolvedWithAlbum) return true;
   if (existing._resolvedWithAlbum === false && existing.stream_url && !hifi) return true;

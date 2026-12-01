@@ -31,8 +31,10 @@ import {
   evaluateAudioWatchdog,
   evaluateYouTubeWatchdog,
   evaluateRecoveryTimeout,
+  RECOVERY_STALL_TIMEOUT_MS,
   SEEK_RECOVERY_TIMEOUT_MS,
   isAudioRecoveryComplete,
+  classifyAudioEnded,
 } from '../utils/playbackWatchdog';
 import {
   computeCrossfadeVolumes,
@@ -49,6 +51,8 @@ export function useWebPlayer({
   repeatMode,
   suppressMediaSession = false,
   isOffline = false,
+  albumCache = null,
+  albumCacheRef: externalAlbumCacheRef = null,
   onNetworkIssue,
   onNetworkHealthy,
   onNext,
@@ -125,6 +129,7 @@ export function useWebPlayer({
   const onPreviousRef = useRef(onPrevious);
   const crossfadeRef = useRef(crossfadeDuration);
   const isOfflineRef = useRef(isOffline);
+  const albumCacheRef = useRef(albumCache);
   const onNetworkIssueRef = useRef(onNetworkIssue);
   const onNetworkHealthyRef = useRef(onNetworkHealthy);
 
@@ -138,6 +143,7 @@ export function useWebPlayer({
   onPreviousRef.current = onPrevious;
   crossfadeRef.current = crossfadeDuration;
   isOfflineRef.current = Boolean(isOffline);
+  albumCacheRef.current = externalAlbumCacheRef?.current || albumCache || null;
   onNetworkIssueRef.current = onNetworkIssue;
   onNetworkHealthyRef.current = onNetworkHealthy;
   isPlayingRef.current = isPlaying;
@@ -574,7 +580,10 @@ export function useWebPlayer({
         if (cached) {
           prepared = { ...prepared, ...cached };
         } else {
-          const resolved = await resolveHifiForTrack(prepared);
+          const resolved = await resolveHifiForTrack(prepared, {
+            mode: 'play',
+            albumCacheMap: albumCacheRef.current,
+          });
           if (resolved?.stream_url) {
             prepared = { ...prepared, ...resolved };
             onSongHifiResolved?.(prepared);
@@ -709,6 +718,8 @@ export function useWebPlayer({
       stallTrackerRef.current = null;
       ytWatchdogRef.current = null;
       pendingAutoplayResumeRef.current = false;
+      failedHifiIdsRef.current.clear();
+      hifiRetryRef.current.clear();
       return;
     }
 
@@ -733,6 +744,10 @@ export function useWebPlayer({
     durationRef.current = initDur;
     hifiRetryRef.current.delete(String(currentSong.id));
     hifiRetryRef.current.delete(`fb:${currentSong.id}`);
+    if (currentSong.stream_url && !currentSong._hifiFailed) {
+      failedHifiIdsRef.current.delete(String(currentSong.id));
+      if (currentSong.hifi_id) failedHifiIdsRef.current.delete(String(currentSong.hifi_id));
+    }
     stallTrackerRef.current = null;
     ytWatchdogRef.current = null;
     pendingAutoplayResumeRef.current = false;
@@ -774,7 +789,11 @@ export function useWebPlayer({
 
       awaitPrePlayGateResolution(
         activeCopy,
-        (track) => resolveHifiForTrack(track, { mode: 'play' }),
+        (track) =>
+          resolveHifiForTrack(track, {
+            mode: 'play',
+            albumCacheMap: albumCacheRef.current,
+          }),
         { hifiVersion: HIFI_MATCHER_VERSION }
       ).then((gateResult) => {
         if (cancelled || gateSeqRef.current !== gateSeq) return;
@@ -932,6 +951,8 @@ export function useWebPlayer({
           source: currentSong.source,
           _hifiFailed: false,
           _userForcedYoutube: false,
+          _hifiGateTimedOut: false,
+          _hifiTransient: false,
           _fallbackAudioUrl: null,
           _isHiddenYtFallback: false,
           _isBackgroundVideoAudio: false,
@@ -1010,12 +1031,22 @@ export function useWebPlayer({
       if (getDeckMode(s) === 'audio') {
         const audio = audioRefs[d]?.current;
         if (audio) {
+          time = audio.currentTime || 0;
+          dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : parseDurationToSecs(s.duration);
           if (audio.ended) {
+            const endKind = classifyAudioEnded({
+              currentSrc: audio.currentSrc,
+              currentTime: time,
+              duration: dur,
+            });
+            if (endKind === 'ignore') return;
+            if (endKind === 'premature_eof') {
+              handleAudioErrorRef.current?.(d, time);
+              return;
+            }
             handleTrackEndRef.current?.(d);
             return;
           }
-          time = audio.currentTime || 0;
-          dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : parseDurationToSecs(s.duration);
 
           // While recovering/seeking back to resume position, preserve currentTimeRef instead of overwriting with 0
           if (isRecoveringRef.current) {
@@ -1185,7 +1216,11 @@ export function useWebPlayer({
 
           awaitPrePlayGateResolution(
             s,
-            (track) => resolveHifiForTrack(track, { mode: 'play' }),
+            (track) =>
+              resolveHifiForTrack(track, {
+                mode: 'play',
+                albumCacheMap: albumCacheRef.current,
+              }),
             { hifiVersion: HIFI_MATCHER_VERSION }
           ).then((gateResult) => {
             if (gateSeqRef.current !== gateSeq) return;
@@ -1324,6 +1359,23 @@ export function useWebPlayer({
       }
       const s = deckSongsRef.current[deckIdx];
       if (!s) return;
+      if (getDeckMode(s) === 'audio') {
+        const audio = audioRefs[deckIdx]?.current;
+        const audioDur =
+          audio && Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration
+            : parseDurationToSecs(s.duration);
+        const endKind = classifyAudioEnded({
+          currentSrc: audio?.currentSrc,
+          currentTime: audio?.currentTime || 0,
+          duration: audioDur,
+        });
+        if (endKind === 'ignore') return;
+        if (endKind === 'premature_eof') {
+          handleAudioErrorRef.current?.(deckIdx, audio?.currentTime || 0);
+          return;
+        }
+      }
       const endKey = `${deckIdx}:${s.uid || s.id}`;
       if (endedDeckKeyRef.current === endKey) return;
       endedDeckKeyRef.current = endKey;
@@ -1530,6 +1582,7 @@ export function useWebPlayer({
                   forceRefresh: true,
                   ignoreBlacklist: true,
                   mode: 'play',
+                  albumCacheMap: albumCacheRef.current,
                 }),
                 new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
               ]);

@@ -11,6 +11,16 @@ export const YT_END_OVERSHOOT_GRACE_MS = 2500;
 export const YT_NEAR_END_STALL_TIMEOUT_MS = 2000;
 export const YT_HIDDEN_STALL_TIMEOUT_MS = 3500;
 
+export function classifyAudioEnded({ currentSrc = '', currentTime = 0, duration = 0 } = {}) {
+  if (String(currentSrc || '').startsWith('data:audio/wav')) {
+    return 'ignore';
+  }
+  if (Number.isFinite(duration) && duration > 15 && Number(currentTime || 0) < duration - 8) {
+    return 'premature_eof';
+  }
+  return 'ended';
+}
+
 export function isAudioRecoveryComplete({
   time = 0,
   seekOnLoad = 0,

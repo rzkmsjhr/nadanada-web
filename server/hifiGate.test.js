@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  PRE_PLAY_GATE_TIMEOUT_MS,
   shouldRunPrePlayGate,
   awaitPrePlayGateResolution,
   shouldApplyLiveHifiSwitch,
@@ -74,6 +75,9 @@ test('awaitPrePlayGateResolution resolves FLAC before playback and handles fallb
   assert.equal(timedOut.timedOut, true);
   assert.equal(timedOut.transient, true);
   assert.equal(timedOut.track._hifiChecked, true);
+  assert.equal(timedOut.track._hifiGateTimedOut, true);
+  assert.equal(timedOut.track._hifiTransient, true);
+  assert.ok(PRE_PLAY_GATE_TIMEOUT_MS >= 15000);
 
   const errored = await awaitPrePlayGateResolution(
     baseTrack,
@@ -133,5 +137,27 @@ test('shouldApplyLiveHifiSwitch blocks mid-song YouTube->FLAC jumps unless manua
       positionSecs: 42,
     }),
     true
+  );
+
+  // Late arrival after pre-play gate timeout can upgrade early before meaningful playback (<4s), but not mid-song (>=4s)
+  assert.equal(
+    shouldApplyLiveHifiSwitch({
+      isHifiEnabled: true,
+      currentSong: resolvedSong,
+      deckSong: { ...ytDeckSong, _hifiGateTimedOut: true },
+      isPlaying: true,
+      positionSecs: 1.8,
+    }),
+    true
+  );
+  assert.equal(
+    shouldApplyLiveHifiSwitch({
+      isHifiEnabled: true,
+      currentSong: resolvedSong,
+      deckSong: { ...ytDeckSong, _hifiGateTimedOut: true },
+      isPlaying: true,
+      positionSecs: 4.5,
+    }),
+    false
   );
 });

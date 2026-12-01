@@ -6,7 +6,7 @@
  * sources mid-song after YouTube has already begun playing.
  */
 
-export const PRE_PLAY_GATE_TIMEOUT_MS = 8000;
+export const PRE_PLAY_GATE_TIMEOUT_MS = 15000;
 
 /**
  * Determine whether a track must pass through the async Pre-Play Hi-Fi gate
@@ -72,18 +72,23 @@ export async function awaitPrePlayGateResolution(
           _hifiChecked: true,
           _hifiFailed: false,
           _userForcedYoutube: false,
+          _hifiGateTimedOut: false,
+          _hifiTransient: false,
         },
       };
     }
 
+    const isTransient = Boolean(resolved?._hifiTransient || timedOut);
     return {
       matched: false,
       timedOut,
-      transient: Boolean(resolved?._hifiTransient),
+      transient: isTransient,
       track: {
         ...song,
         ...versionMeta,
         _hifiChecked: true,
+        _hifiGateTimedOut: Boolean(timedOut),
+        _hifiTransient: isTransient,
       },
     };
   } catch {
@@ -96,6 +101,8 @@ export async function awaitPrePlayGateResolution(
         ...song,
         ...versionMeta,
         _hifiChecked: true,
+        _hifiGateTimedOut: false,
+        _hifiTransient: true,
       },
     };
   } finally {
@@ -106,7 +113,8 @@ export async function awaitPrePlayGateResolution(
 /**
  * Decide whether a live Hi-Fi update on an already-mounted active deck may
  * swap its source. Mid-song YouTube->FLAC upgrades only happen when explicitly
- * requested by user manual retry, or before playback has begun.
+ * requested by user manual retry, late arrival right after gate timeout, or
+ * before playback has begun.
  */
 export function shouldApplyLiveHifiSwitch({
   isHifiEnabled,
@@ -120,5 +128,9 @@ export function shouldApplyLiveHifiSwitch({
     return false;
   }
   if (currentSong._manualHifiRetry) return true;
-  return !isPlaying && (Number(positionSecs) || 0) < 0.25;
+  const pos = Number(positionSecs) || 0;
+  if (Boolean(deckSong._hifiGateTimedOut || currentSong._hifiGateTimedOut) && pos < 4) {
+    return true;
+  }
+  return !isPlaying && pos < 0.25;
 }

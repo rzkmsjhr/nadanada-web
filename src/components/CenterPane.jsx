@@ -409,6 +409,12 @@ function DeckMediaLayer({
       }
     };
 
+    const handleCanPlayStart = () => {
+      if (!cancelled && audio.paused && (player.isPlayingRef?.current || player.isCrossfading)) {
+        startPlayback();
+      }
+    };
+
     if (targetSeek > 0) {
       audio.addEventListener('loadedmetadata', handleLoadedMeta, { once: true });
       audio.addEventListener('canplay', handleCanPlaySeek, { once: true });
@@ -420,6 +426,9 @@ function DeckMediaLayer({
       }
     } else if (isActiveDeck) {
       startPlayback();
+      if (audio.paused && audio.readyState < 3) {
+        audio.addEventListener('canplay', handleCanPlayStart, { once: true });
+      }
     } else {
       player.applyDeckVolume(deckIdx, 0);
       if (!didReload) audio.load();
@@ -429,6 +438,7 @@ function DeckMediaLayer({
       cancelled = true;
       audio.removeEventListener('loadedmetadata', handleLoadedMeta);
       audio.removeEventListener('canplay', handleCanPlaySeek);
+      audio.removeEventListener('canplay', handleCanPlayStart);
     };
   }, [
     deckSong?.id,
@@ -554,7 +564,12 @@ function DeckMediaLayer({
           player.markDeckReady(deckIdx);
         }}
         onCanPlayThrough={() => deckSong && mode === 'audio' && player.markDeckReady(deckIdx)}
-        onEnded={() => deckSong && mode === 'audio' && player.handleTrackEnd(deckIdx)}
+        onEnded={() =>
+          deckSong &&
+          mode === 'audio' &&
+          !String(audioRef.current?.currentSrc || '').startsWith('data:audio/wav') &&
+          player.handleTrackEnd(deckIdx)
+        }
         onError={() => deckSong && mode === 'audio' && player.handleAudioError(deckIdx)}
         style={{ display: 'none' }}
       />
