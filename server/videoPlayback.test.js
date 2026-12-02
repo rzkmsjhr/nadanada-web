@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   extractVideoId,
   isTabHidden,
+  isDocumentHidden,
   buildVideoAudioStreamUrl,
   createBackgroundVideoTrack,
   createHiddenSongAudioTrack,
@@ -23,6 +24,10 @@ test('isTabHidden and shouldUseBackgroundVideoAudio detect inactive-tab video tr
   assert.equal(isTabHidden({ visibilityState: 'visible', hasFocus: () => false }), true);
   assert.equal(isTabHidden({ visibilityState: 'visible', hasFocus: () => true }), false);
   assert.equal(isTabHidden(null), false);
+
+  assert.equal(isDocumentHidden({ visibilityState: 'visible', hasFocus: () => false }), false);
+  assert.equal(isDocumentHidden({ visibilityState: 'hidden', hasFocus: () => true }), true);
+  assert.equal(isDocumentHidden(null), false);
 
   assert.equal(shouldUseBackgroundVideoAudio({ isVideo: true, isHidden: true }), true);
   assert.equal(shouldUseBackgroundVideoAudio({ isVideo: true, isHidden: false }), false);

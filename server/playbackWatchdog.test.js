@@ -16,6 +16,9 @@ import {
   isAudioRecoveryComplete,
   classifyAudioEnded,
   shouldRetryAudioError,
+  resolveEffectiveAudioDuration,
+  doesAudioSrcMatchTrack,
+  doesYouTubePlayerMatchTrack,
 } from '../src/utils/playbackWatchdog.js';
 
 test('evaluateAudioWatchdog resets retry budget on healthy progress and detects throttled or near-end stalls', () => {
@@ -340,4 +343,45 @@ test('shouldRetryAudioError allows decode error retries before falling back and 
   // Mid-song network error (code 2) retries up to maxAttempts (4)
   assert.equal(shouldRetryAudioError({ errorCode: 2, attempts: 3, pos: 45, maxAttempts: 4 }), true);
   assert.equal(shouldRetryAudioError({ errorCode: 2, attempts: 4, pos: 45, maxAttempts: 4 }), false);
+});
+
+test('resolveEffectiveAudioDuration, doesAudioSrcMatchTrack, and doesYouTubePlayerMatchTrack block stale or truncated skip cascades', () => {
+  // Truncated progressive FLAC duration (4.2s) vs expected track length (240s) uses 240s so it flags premature EOF
+  assert.equal(resolveEffectiveAudioDuration(4.2, 240), 240);
+  assert.equal(resolveEffectiveAudioDuration(238.5, 240), 238.5);
+
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'https://example.com/hifi/stream?id=kuwo_222',
+      expectedUrl: '/hifi/stream?id=kuwo_222',
+      currentTime: 4.2,
+      duration: 4.2,
+      expectedDuration: 240,
+    }),
+    'premature_eof'
+  );
+
+  // Stale audio element still holding previous track (kuwo_111) while deck switched to kuwo_222 must be ignored
+  assert.equal(
+    doesAudioSrcMatchTrack('https://example.com/hifi/stream?id=kuwo_111', '/hifi/stream?id=kuwo_222'),
+    false
+  );
+  assert.equal(
+    doesAudioSrcMatchTrack('https://example.com/hifi/stream?id=kuwo_222&retry=1&t=999', '/hifi/stream?id=kuwo_222'),
+    true
+  );
+  assert.equal(
+    classifyAudioEnded({
+      currentSrc: 'https://example.com/hifi/stream?id=kuwo_111',
+      expectedUrl: '/hifi/stream?id=kuwo_222',
+      currentTime: 190,
+      duration: 192,
+      expectedDuration: 240,
+    }),
+    'ignore'
+  );
+
+  assert.equal(doesYouTubePlayerMatchTrack('AAAAAAAAAAA', 'BBBBBBBBBBB'), false);
+  assert.equal(doesYouTubePlayerMatchTrack('BBBBBBBBBBB', 'BBBBBBBBBBB'), true);
+  assert.equal(doesYouTubePlayerMatchTrack('', 'BBBBBBBBBBB'), true);
 });

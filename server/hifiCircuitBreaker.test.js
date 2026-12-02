@@ -154,6 +154,7 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
     });
     assert.equal(r1.matched, false);
     assert.equal(r1.transient, false);
+    assert.equal(r1.degraded, true);
     assert.equal(wyySearchCalls, 1, 'WYY code=-1 must not retry 3 times');
     assert.equal(monoCalls, 1, 'Monochrome failure must break multi-query loop immediately');
 
@@ -190,6 +191,7 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
     const elapsed = Date.now() - t0;
 
     assert.equal(r3.matched, false);
+    assert.equal(r3.degraded, true);
     assert.deepEqual(monoSearch, []);
     assert.equal(wyySearchCalls, 2, 'Open WYY breaker must block outbound WYY searches');
     assert.equal(monoCalls, 1, 'Open Monochrome breaker must block resolve & searchMonochrome');

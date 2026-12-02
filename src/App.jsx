@@ -35,6 +35,7 @@ import {
   extractEndlessSeedTracks,
   pickCoreExpansionSeed,
   isCohesiveExpansionMix,
+  filterCohesiveSeedMixes,
   pickNextEndlessCandidate,
 } from './utils/endlessPlay';
 import { filterSearchResultsByTab } from './utils/searchFilters';
@@ -202,6 +203,7 @@ export default function App() {
   const endlessExpansionRef = useRef({ sig: '', coreSeedIds: [] });
   const isEndlessActiveRef = useRef(false);
   const pendingEndlessAdvanceRef = useRef(false);
+  const [endlessRetryTick, setEndlessRetryTick] = useState(0);
   const handlePrevRef = useRef(null);
   const trendingReqIdRef = useRef(0);
 
@@ -379,6 +381,8 @@ export default function App() {
   const preparedYtAudioIdsRef = useRef(new Set());
   const queueRef = useRef(queue);
   queueRef.current = queue;
+  const currentIndexRef = useRef(currentIndex);
+  currentIndexRef.current = currentIndex;
 
   useEffect(() => {
     const vid = extractVideoId(nextVideoSong);
@@ -883,7 +887,10 @@ export default function App() {
     if (currentIndex < queue.length - 2 || endlessFetchingRef.current) return;
 
     const latestQueue = queueRef.current;
-    const { seeds, userBlockTracks, seedSignature } = extractEndlessSeedTracks(latestQueue, { maxSeeds: 3 });
+    const { seeds, userBlockTracks, seedSignature } = extractEndlessSeedTracks(latestQueue, {
+      maxSeeds: 3,
+      currentIndex,
+    });
     if (seeds.length === 0) return;
 
     if (endlessExpansionRef.current.sig !== seedSignature) {
@@ -914,6 +921,7 @@ export default function App() {
     };
 
     endlessFetchingRef.current = true;
+    let abortedForSeedChange = false;
 
     (async () => {
       try {
@@ -923,22 +931,14 @@ export default function App() {
           pendingEndlessAdvanceRef.current = false;
           return;
         }
-        if (extractEndlessSeedTracks(queueRef.current, { maxSeeds: 3 }).seedSignature !== seedSignature) {
+        if (extractEndlessSeedTracks(queueRef.current, { maxSeeds: 3, currentIndex: currentIndexRef.current }).seedSignature !== seedSignature) {
+          abortedForSeedChange = true;
           return;
         }
 
-        const seedMixes = [];
-        seedIds.forEach((vid, idx) => {
-          const tracks = rawSeedMixes[idx];
-          if (Array.isArray(tracks) && tracks.length > 0) {
-            seedMixes.push({
-              seedId: vid,
-              weight: idx === 0 ? 1.0 : 0.95,
-              tracks,
-              isCoreNeighbor: false,
-            });
-          }
-        });
+        const seedMixes = filterCohesiveSeedMixes(
+          seedIds.map((vid, idx) => ({ seedId: vid, tracks: rawSeedMixes[idx] || [] }))
+        );
 
         if (seedMixes.length === 0) {
           pendingEndlessAdvanceRef.current = false;
@@ -948,43 +948,30 @@ export default function App() {
         const primaryMix = seedMixes[0].tracks;
         const usedSeedSet = new Set([...seedIds, ...endlessExpansionRef.current.coreSeedIds]);
 
-        // For single-seed sessions, fetch 1 core neighbor mix so consensus does not rely on a single list
-        if (seeds.length === 1 && endlessExpansionRef.current.coreSeedIds.length === 0) {
-          const coreNeighbor = pickCoreExpansionSeed(primaryMix, {
-            usedSeedIds: usedSeedSet,
-            userBlockTracks,
-            isVideoFn: isVideoTrack,
-          });
-          const coreId = extractVideoId(coreNeighbor);
-          if (coreId) {
-            usedSeedSet.add(coreId);
-            endlessExpansionRef.current.coreSeedIds.push(coreId);
-            await fetchMixCached(coreId);
+        if (endlessExpansionRef.current.coreSeedIds.length > 0) {
+          const coreMixResults = await Promise.all(
+            endlessExpansionRef.current.coreSeedIds.map(async (coreId) => ({
+              coreId,
+              tracks: await fetchMixCached(coreId),
+            }))
+          );
+          if (!isEndlessActiveRef.current || queueRef.current.length === 0) {
+            pendingEndlessAdvanceRef.current = false;
+            return;
           }
-        }
-
-        const coreMixResults = await Promise.all(
-          endlessExpansionRef.current.coreSeedIds.map(async (coreId) => ({
-            coreId,
-            tracks: await fetchMixCached(coreId),
-          }))
-        );
-        if (!isEndlessActiveRef.current || queueRef.current.length === 0) {
-          pendingEndlessAdvanceRef.current = false;
-          return;
-        }
-        if (extractEndlessSeedTracks(queueRef.current, { maxSeeds: 3 }).seedSignature !== seedSignature) {
-          return;
-        }
-
-        for (const { coreId, tracks } of coreMixResults) {
-          if (Array.isArray(tracks) && tracks.length > 0 && isCohesiveExpansionMix(tracks, primaryMix)) {
-            seedMixes.push({
-              seedId: coreId,
-              weight: 0.75,
-              tracks,
-              isCoreNeighbor: true,
-            });
+          if (extractEndlessSeedTracks(queueRef.current, { maxSeeds: 3, currentIndex: currentIndexRef.current }).seedSignature !== seedSignature) {
+            abortedForSeedChange = true;
+            return;
+          }
+          for (const { coreId, tracks } of coreMixResults) {
+            if (Array.isArray(tracks) && tracks.length > 0 && isCohesiveExpansionMix(tracks, primaryMix)) {
+              seedMixes.push({
+                seedId: coreId,
+                weight: 0.55,
+                tracks,
+                isCoreNeighbor: true,
+              });
+            }
           }
         }
 
@@ -1013,13 +1000,14 @@ export default function App() {
               pendingEndlessAdvanceRef.current = false;
               return;
             }
-            if (extractEndlessSeedTracks(queueRef.current, { maxSeeds: 3 }).seedSignature !== seedSignature) {
+            if (extractEndlessSeedTracks(queueRef.current, { maxSeeds: 3, currentIndex: currentIndexRef.current }).seedSignature !== seedSignature) {
+              abortedForSeedChange = true;
               return;
             }
             if (Array.isArray(extraTracks) && extraTracks.length > 0 && isCohesiveExpansionMix(extraTracks, primaryMix)) {
               seedMixes.push({
                 seedId: extraId,
-                weight: 0.75,
+                weight: 0.55,
                 tracks: extraTracks,
                 isCoreNeighbor: true,
               });
@@ -1060,9 +1048,12 @@ export default function App() {
       } catch {}
       finally {
         endlessFetchingRef.current = false;
+        if (abortedForSeedChange) {
+          setEndlessRetryTick((n) => n + 1);
+        }
       }
     })();
-  }, [isIsolatedPlayback, isEndlessPlay, isShuffle, queue.length, currentIndex, isHifiEnabled, activatePlaybackTarget]);
+  }, [isIsolatedPlayback, isEndlessPlay, isShuffle, queue.length, currentIndex, endlessRetryTick, isHifiEnabled, activatePlaybackTarget]);
 
   // Load Trending chart
   const loadTrending = useCallback(async (region) => {

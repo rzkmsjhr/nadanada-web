@@ -5,6 +5,7 @@ import {
   extractEndlessSeedTracks,
   buildAllowedScripts,
   isCohesiveExpansionMix,
+  filterCohesiveSeedMixes,
   pickCoreExpansionSeed,
   pickNextEndlessCandidate,
   parseTrackDurationSecs,
@@ -166,4 +167,55 @@ test('artist spacing, normalized duplicate detection, and karaoke / short-clip f
   });
 
   assert.equal(picked?.id, 'freshRock01');
+});
+
+test('vibe switch drops off-vibe older queue seeds and anchors on currentIndex', () => {
+  const queue = [
+    makeTrack('rockOld0001', 'The Reason', 'Hoobastank', '3:52'),
+    makeTrack('rockOld0002', 'Numb', 'Linkin Park', '3:08'),
+    makeTrack('totoSeed001', 'Lea', 'Toto', '4:29'),
+    makeTrack('futureQue01', 'Wake Me Up', 'Avicii', '4:09'),
+  ];
+
+  // Scoped to currentIndex=2 (Toto - Lea): should NOT pick futureQue01 (Avicii) as seed, and Toto Lea must be seeds[0]
+  const { seeds, userBlockTracks } = extractEndlessSeedTracks(queue, { maxSeeds: 3, currentIndex: 2 });
+  assert.equal(seeds[0].id, 'totoSeed001');
+  assert.ok(!seeds.some((s) => s.id === 'futureQue01'));
+
+  const totoMix = [
+    makeTrack('totoCand001', "You're the Inspiration", 'Chicago', '3:50', { mix_rank: 0 }),
+    makeTrack('totoCand002', 'If Ever You Are In My Arms Again', 'Peabo Bryson', '4:14', { mix_rank: 1 }),
+    makeTrack('totoCand003', 'Do You Remember?', 'Phil Collins', '4:36', { mix_rank: 2 }),
+  ];
+  const rockMix = [
+    makeTrack('rockCand901', 'Kryptonite', '3 Doors Down', '3:54', { mix_rank: 0 }),
+    makeTrack('rockCand902', 'In the End', 'Linkin Park', '3:36', { mix_rank: 1 }),
+  ];
+
+  const filtered = filterCohesiveSeedMixes([
+    { seedId: 'totoSeed001', tracks: totoMix },
+    { seedId: 'rockOld0002', tracks: rockMix },
+    { seedId: 'rockOld0001', tracks: rockMix },
+  ]);
+  // Disjoint 2000s rock mixes must be dropped instead of outvoting Toto - Lea
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].seedId, 'totoSeed001');
+
+  const picked = pickNextEndlessCandidate({
+    queue: queue.slice(0, 3),
+    userBlockTracks,
+    seedMixes: filtered,
+  });
+  assert.equal(picked?.id, 'totoCand001');
+
+  // Single-seed with 1 cohesive coreNeighbor does not penalize top primary-mix tracks
+  const withCoreNeighbor = pickNextEndlessCandidate({
+    queue: queue.slice(0, 3),
+    userBlockTracks,
+    seedMixes: [
+      ...filtered,
+      { seedId: 'totoCand002', weight: 0.55, tracks: [totoMix[1], totoMix[2]], isCoreNeighbor: true },
+    ],
+  });
+  assert.ok(['totoCand001', 'totoCand002', 'totoCand003'].includes(withCoreNeighbor?.id));
 });

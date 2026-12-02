@@ -19,6 +19,7 @@ import {
   buildVideoAudioStreamUrl,
   createHiddenSongAudioTrack,
   isTabHidden,
+  isDocumentHidden,
   shouldUseHiddenSongAudioFallback,
 } from '../utils/videoPlayback';
 import { sanitizeTrackAlbum } from '../utils/albumMetadata';
@@ -36,6 +37,9 @@ import {
   isAudioRecoveryComplete,
   classifyAudioEnded,
   shouldRetryAudioError,
+  resolveEffectiveAudioDuration,
+  doesAudioSrcMatchTrack,
+  doesYouTubePlayerMatchTrack,
 } from '../utils/playbackWatchdog';
 import {
   computeCrossfadeVolumes,
@@ -86,6 +90,7 @@ export function useWebPlayer({
   const isPlayingRef = useRef(false);
   const isCrossfadingRef = useRef(false);
   const isPreloadingRef = useRef(false);
+  const preloadingKeyRef = useRef(null);
   const hasPreloadedRef = useRef(false);
   const deckReadyRef = useRef([false, false]);
   const pendingCrossfadeRef = useRef(false);
@@ -206,7 +211,7 @@ export function useWebPlayer({
       if (
         track &&
         shouldUseHiddenSongAudioFallback(track, {
-          isHidden: isTabHidden(),
+          isHidden: isDocumentHidden(),
           isAudioMode: getDeckMode(track) === 'audio',
         })
       ) {
@@ -336,6 +341,7 @@ export function useWebPlayer({
     }
     isCrossfadingRef.current = false;
     isPreloadingRef.current = false;
+    preloadingKeyRef.current = null;
     hasPreloadedRef.current = false;
     pendingCrossfadeRef.current = false;
     deckReadyRef.current[1 - activeDeckRef.current] = false;
@@ -440,9 +446,15 @@ export function useWebPlayer({
     const newDeck = 1 - oldDeck;
     const incoming = deckSongsRef.current[newDeck];
 
+    clearRecoveryTimers();
     clearCrossfadeTimers();
     stopDeckMedia(oldDeck);
     updateDeckSong(oldDeck, null);
+
+    gateSeqRef.current += 1;
+    isGatedPendingRef.current = false;
+    setGatingHifiState(false);
+    endedDeckKeyRef.current = null;
 
     activeDeckRef.current = newDeck;
     setActiveDeck(newDeck);
@@ -455,13 +467,15 @@ export function useWebPlayer({
       justCrossfadedSongIdRef.current = incoming.uid || incoming.id;
       hifiRetryRef.current.delete(String(incoming.id));
       hifiRetryRef.current.delete(`fb:${incoming.id}`);
-      syncedDur = parseDurationToSecs(incoming.duration);
+      const expectedDur = parseDurationToSecs(incoming.duration);
+      syncedDur = expectedDur;
       if (getDeckMode(incoming) === 'audio') {
         const newAudio = audioRefs[newDeck]?.current;
         if (newAudio) {
           syncedTime = Number.isFinite(newAudio.currentTime) ? newAudio.currentTime : 0;
-          if (Number.isFinite(newAudio.duration) && newAudio.duration > 0) {
-            syncedDur = newAudio.duration;
+          syncedDur = resolveEffectiveAudioDuration(newAudio.duration, expectedDur);
+          if (!newAudio.paused && newAudio.readyState >= 3) {
+            setIsBuffering(false);
           }
           if (newAudio.paused && isPlayingRef.current) {
             newAudio.play?.().catch((err) => handleAudioPlayRejected(newDeck, err));
@@ -472,8 +486,10 @@ export function useWebPlayer({
         try {
           const ytTime = newYt?.getCurrentTime?.();
           const ytDur = newYt?.getDuration?.();
+          const ytState = newYt?.getPlayerState?.();
           if (Number.isFinite(ytTime) && ytTime > 0) syncedTime = ytTime;
           if (Number.isFinite(ytDur) && ytDur > 0) syncedDur = ytDur;
+          if (ytState === 1) setIsBuffering(false);
         } catch {}
       }
     }
@@ -486,7 +502,7 @@ export function useWebPlayer({
     setPlayCount(0);
     hasTriggeredEndCrossfadeRef.current = false;
     onNextRef.current?.({ fromCrossfade: true });
-  }, [clearCrossfadeTimers, stopDeckMedia, updateDeckSong, applyDeckVolume, getDeckMode, handleAudioPlayRejected]);
+  }, [clearRecoveryTimers, clearCrossfadeTimers, stopDeckMedia, updateDeckSong, applyDeckVolume, getDeckMode, handleAudioPlayRejected, setGatingHifiState]);
 
   const startCrossfadeRamp = useCallback(
     (remainingSecs) => {
@@ -597,6 +613,7 @@ export function useWebPlayer({
       if (!song || isPreloadingRef.current || hasPreloadedRef.current) return;
       const preloadKey = song.uid || song.id;
       isPreloadingRef.current = true;
+      preloadingKeyRef.current = String(preloadKey);
       const inDeck = 1 - activeDeckRef.current;
       deckReadyRef.current[inDeck] = false;
 
@@ -620,12 +637,15 @@ export function useWebPlayer({
       // Abort if queue was reordered, skipped, or canceled while awaiting resolution
       const currentNextKey = nextSongRef.current ? nextSongRef.current.uid || nextSongRef.current.id : null;
       if (!isPreloadingRef.current || currentNextKey !== preloadKey || 1 - activeDeckRef.current !== inDeck) {
+        isPreloadingRef.current = false;
+        preloadingKeyRef.current = null;
         return;
       }
 
       const deckPrepared = maybeWrapHiddenSongFallback(prepared, 0);
-      if (isTabHidden() && getDeckMode(deckPrepared) !== 'audio') {
+      if (isDocumentHidden() && getDeckMode(deckPrepared) !== 'audio') {
         isPreloadingRef.current = false;
+        preloadingKeyRef.current = null;
         return;
       }
 
@@ -633,6 +653,7 @@ export function useWebPlayer({
       applyDeckVolume(inDeck, 0);
       hasPreloadedRef.current = true;
       isPreloadingRef.current = false;
+      preloadingKeyRef.current = null;
 
       if (preloadTimeoutRef.current) clearTimeout(preloadTimeoutRef.current);
       preloadTimeoutRef.current = setTimeout(() => {
@@ -883,7 +904,30 @@ export function useWebPlayer({
           curAudio.load();
         } catch {}
       }
+      const curYt = ytRefs[curDeck]?.current;
+      if (curYt) {
+        try {
+          const loadedId = curYt.getVideoData?.()?.video_id || '';
+          const expectedYtId = deckTrack.youtube_id || deckTrack.id;
+          if (!doesYouTubePlayerMatchTrack(loadedId, expectedYtId)) {
+            curYt.stopVideo?.();
+          }
+        } catch {}
+      }
     } else {
+      const curAudio = audioRefs[curDeck]?.current;
+      const expectedAudioUrl = deckTrack._fallbackAudioUrl || deckTrack.stream_url || '';
+      if (
+        curAudio &&
+        (curAudio.ended || (curAudio.currentSrc && !doesAudioSrcMatchTrack(curAudio.currentSrc, expectedAudioUrl)))
+      ) {
+        try {
+          programmaticPauseUntilRef.current = Date.now() + 300;
+          curAudio.pause();
+          curAudio.removeAttribute('src');
+          curAudio.load();
+        } catch {}
+      }
       try { ytRefs[curDeck]?.current?.stopVideo?.(); } catch {}
     }
 
@@ -912,7 +956,7 @@ export function useWebPlayer({
       clearRecoveryTimers();
       const audio = audioRefs[curDeck]?.current;
       const pos = Math.max(audio?.currentTime > 0.25 ? audio.currentTime : 0, currentTimeRef.current || 0);
-      isRecoveringRef.current = pos > 0;
+      setRecoveringState(pos > 0);
       if (audio) {
         programmaticPauseUntilRef.current = Date.now() + 300;
         audio.pause();
@@ -939,7 +983,7 @@ export function useWebPlayer({
       try { yt?.stopVideo?.(); } catch {}
       const pos = Math.max(yt?.getCurrentTime?.() || 0, currentTimeRef.current || 0);
       const targetSeek = currentSong._seekOnLoad > 0 ? currentSong._seekOnLoad : Math.floor(pos);
-      isRecoveringRef.current = targetSeek > 0;
+      setRecoveringState(targetSeek > 0);
       updateDeckSong(curDeck, {
         ...deckSong,
         ...currentSong,
@@ -1008,12 +1052,13 @@ export function useWebPlayer({
     const inDeck = 1 - activeDeckRef.current;
     const inSong = deckSongsRef.current[inDeck];
     const inKey = inSong ? String(inSong.uid || inSong.id) : null;
+    const activeInKey = inKey || preloadingKeyRef.current;
     const hasPendingOrActive =
       isPreloadingRef.current ||
       hasPreloadedRef.current ||
       isCrossfadingRef.current ||
       pendingCrossfadeRef.current;
-    if (hasPendingOrActive && inKey !== nextKey) {
+    if (hasPendingOrActive && activeInKey !== nextKey) {
       cancelCrossfade();
       hasTriggeredEndCrossfadeRef.current = false;
     }
@@ -1022,8 +1067,17 @@ export function useWebPlayer({
   const syncAudioProgress = useCallback(
     (time, dur) => {
       if (!isPlayingRef.current || isDraggingRef.current || isRecoveringRef.current) return;
+      const curDeck = activeDeckRef.current;
+      const s = deckSongsRef.current[curDeck];
+      const audioEl = audioRefs[curDeck]?.current;
+      const expectedUrl = s?._fallbackAudioUrl || s?.stream_url || '';
+      if (audioEl?.currentSrc && expectedUrl && !doesAudioSrcMatchTrack(audioEl.currentSrc, expectedUrl)) {
+        return;
+      }
       const safeTime = Number(time) || 0;
-      const safeDur = Number.isFinite(dur) && dur > 0 ? dur : durationRef.current || 0;
+      const expectedDur = parseDurationToSecs(s?.duration);
+      const effDur = resolveEffectiveAudioDuration(dur, expectedDur);
+      const safeDur = effDur > 0 ? effDur : durationRef.current || 0;
       if (safeTime > 0.25 || currentTimeRef.current < 0.5) {
         currentTimeRef.current = safeTime;
       }
@@ -1059,13 +1113,20 @@ export function useWebPlayer({
       if (getDeckMode(s) === 'audio') {
         const audio = audioRefs[d]?.current;
         if (audio) {
+          const expectedUrl = s._fallbackAudioUrl || s.stream_url || '';
+          if (audio.currentSrc && expectedUrl && !doesAudioSrcMatchTrack(audio.currentSrc, expectedUrl)) {
+            return;
+          }
+          const expectedDur = parseDurationToSecs(s.duration);
           time = audio.currentTime || 0;
-          dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : parseDurationToSecs(s.duration);
+          dur = resolveEffectiveAudioDuration(audio.duration, expectedDur);
           if (audio.ended) {
             const endKind = classifyAudioEnded({
               currentSrc: audio.currentSrc,
+              expectedUrl,
               currentTime: time,
-              duration: dur,
+              duration: audio.duration,
+              expectedDuration: expectedDur,
             });
             if (endKind === 'ignore') return;
             if (endKind === 'premature_eof') {
@@ -1135,9 +1196,15 @@ export function useWebPlayer({
         }
       } else {
         const yt = ytRefs[d]?.current;
+        const expectedYtId = s.youtube_id || s.id;
         let ytState = -1;
+        let loadedYtId = '';
         if (yt) {
           try {
+            loadedYtId = yt.getVideoData?.()?.video_id || '';
+            if (!doesYouTubePlayerMatchTrack(loadedYtId, expectedYtId)) {
+              return;
+            }
             ytState = yt.getPlayerState?.();
             if (ytState === 0) {
               handleTrackEndRef.current?.(d);
@@ -1149,9 +1216,19 @@ export function useWebPlayer({
         }
         if (isRecoveringRef.current) {
           if (time > 0.25 && (!s._seekOnLoad || Math.abs(time - s._seekOnLoad) <= 4)) {
-            isRecoveringRef.current = false;
+            setRecoveringState(false);
           } else {
-            return;
+            const ytTimedOut = evaluateRecoveryTimeout({
+              isRecovering: true,
+              recoveringSinceMs: recoveringSinceRef.current,
+              nowMs,
+              timeoutMs: SEEK_RECOVERY_TIMEOUT_MS,
+            });
+            if (ytTimedOut) {
+              setRecoveringState(false);
+            } else {
+              return;
+            }
           }
         }
         if (yt) {
@@ -1161,7 +1238,7 @@ export function useWebPlayer({
             playerState: ytState,
             time,
             duration: dur,
-            isHidden: isTabHidden(),
+            isHidden: isDocumentHidden(),
             nowMs,
             tracker: ytWatchdogRef.current,
           });
@@ -1332,7 +1409,7 @@ export function useWebPlayer({
       const s = deckSongsRef.current[d];
       if (!s) return;
       const clamped = Math.max(0, Number(targetTime) || 0);
-      isRecoveringRef.current = false;
+      setRecoveringState(false);
       currentTimeRef.current = clamped;
       setCurrentTime(clamped);
       window.dispatchEvent(new CustomEvent('timeupdate', { detail: clamped }));
@@ -1389,20 +1466,28 @@ export function useWebPlayer({
       if (!s) return;
       if (getDeckMode(s) === 'audio') {
         const audio = audioRefs[deckIdx]?.current;
-        const audioDur =
-          audio && Number.isFinite(audio.duration) && audio.duration > 0
-            ? audio.duration
-            : parseDurationToSecs(s.duration);
+        const expectedUrl = s._fallbackAudioUrl || s.stream_url || '';
+        const expectedDur = parseDurationToSecs(s.duration);
         const endKind = classifyAudioEnded({
           currentSrc: audio?.currentSrc,
+          expectedUrl,
           currentTime: audio?.currentTime || 0,
-          duration: audioDur,
+          duration: audio?.duration,
+          expectedDuration: expectedDur,
         });
         if (endKind === 'ignore') return;
         if (endKind === 'premature_eof') {
           handleAudioErrorRef.current?.(deckIdx, audio?.currentTime || 0);
           return;
         }
+      } else {
+        const yt = ytRefs[deckIdx]?.current;
+        const expectedYtId = s.youtube_id || s.id;
+        let loadedYtId = '';
+        try {
+          loadedYtId = yt?.getVideoData?.()?.video_id || '';
+        } catch {}
+        if (!doesYouTubePlayerMatchTrack(loadedYtId, expectedYtId)) return;
       }
       const endKey = `${deckIdx}:${s.uid || s.id}`;
       if (endedDeckKeyRef.current === endKey) return;
@@ -1489,13 +1574,9 @@ export function useWebPlayer({
         return;
       }
 
-      // Inactive / preload deck failure: abort preload/crossfade cleanly without poisoning the track before active-deck retry runs
+      // Inactive / preload deck failure: abort preload/crossfade cleanly without poisoning or skipping the active song
       if (deckIdx !== activeDeckRef.current) {
-        if (isCrossfadingRef.current) {
-          finishCrossfade();
-        } else {
-          cancelCrossfade();
-        }
+        cancelCrossfade();
         return;
       }
 
@@ -1532,7 +1613,7 @@ export function useWebPlayer({
             audioEl.load();
           } catch {}
         }
-        if (s._isHiddenYtFallback && !isTabHidden() && !s._ytFailed) {
+        if (s._isHiddenYtFallback && !s._ytFailed) {
           setRecoveringState(pos > 0);
           updateDeckSong(deckIdx, {
             ...s,
@@ -1682,11 +1763,6 @@ export function useWebPlayer({
           return;
         }
       }
-
-      if (isTabHidden()) {
-        setRecoveringState(false);
-        onNextRef.current?.({ fromError: true, failedSong: s });
-      }
     },
     [getDeckMode, updateDeckSong, setRecoveringState]
   );
@@ -1702,7 +1778,7 @@ export function useWebPlayer({
           const fallbackUrl = proxyUrl || (await api.getStreamUrl(s.youtube_id || s.id))?.url;
           if (fallbackUrl && deckSongsRef.current[deckIdx]?.id === s.id) {
             const pos = deckIdx === activeDeckRef.current ? currentTimeRef.current || 0 : 0;
-            isRecoveringRef.current = deckIdx === activeDeckRef.current && pos > 0;
+            setRecoveringState(deckIdx === activeDeckRef.current && pos > 0);
             updateDeckSong(deckIdx, {
               ...s,
               _fallbackAudioUrl: fallbackUrl,
@@ -1716,7 +1792,7 @@ export function useWebPlayer({
         } catch {}
       }
       if (deckIdx === activeDeckRef.current) {
-        isRecoveringRef.current = false;
+        setRecoveringState(false);
         onNextRef.current?.({ fromError: true });
       }
     },

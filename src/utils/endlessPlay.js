@@ -68,14 +68,19 @@ export function normalizeEndlessTitle(title = '') {
     .trim();
 }
 
-export function extractEndlessSeedTracks(queue = [], { maxSeeds = 3 } = {}) {
+export function extractEndlessSeedTracks(queue = [], { maxSeeds = 3, currentIndex = -1 } = {}) {
   if (!Array.isArray(queue) || queue.length === 0) {
     return { seeds: [], userBlockTracks: [], seedSignature: '' };
   }
 
+  const scopedQueue =
+    Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < queue.length
+      ? queue.slice(0, currentIndex + 1)
+      : queue;
+
   let lastUserIdx = -1;
-  for (let i = queue.length - 1; i >= 0; i--) {
-    if (queue[i] && !queue[i].isEndlessGenerated) {
+  for (let i = scopedQueue.length - 1; i >= 0; i--) {
+    if (scopedQueue[i] && !scopedQueue[i].isEndlessGenerated) {
       lastUserIdx = i;
       break;
     }
@@ -84,7 +89,7 @@ export function extractEndlessSeedTracks(queue = [], { maxSeeds = 3 } = {}) {
   const userBlockTracks = [];
   if (lastUserIdx >= 0) {
     for (let i = lastUserIdx; i >= 0; i--) {
-      const item = queue[i];
+      const item = scopedQueue[i];
       if (!item || item.isEndlessGenerated) break;
       userBlockTracks.unshift(item);
     }
@@ -92,7 +97,7 @@ export function extractEndlessSeedTracks(queue = [], { maxSeeds = 3 } = {}) {
 
   let validUserSeeds = userBlockTracks.filter((t) => Boolean(extractVideoId(t)));
   if (validUserSeeds.length === 0) {
-    const fallback = queue.find((t) => Boolean(extractVideoId(t)));
+    const fallback = scopedQueue.find((t) => Boolean(extractVideoId(t)));
     if (fallback) validUserSeeds = [fallback];
   }
 
@@ -209,6 +214,39 @@ export function isCohesiveExpansionMix(candidateMix, primaryMix) {
   return overlapCount >= 2 || overlapRatio >= 0.12;
 }
 
+export function filterCohesiveSeedMixes(rawSeedEntries = []) {
+  if (!Array.isArray(rawSeedEntries) || rawSeedEntries.length === 0) return [];
+  const primaryIdx = rawSeedEntries.findIndex(
+    (entry) => Array.isArray(entry?.tracks) && entry.tracks.length > 0
+  );
+  if (primaryIdx < 0) return [];
+
+  const primaryEntry = rawSeedEntries[primaryIdx];
+  const seedMixes = [
+    {
+      seedId: primaryEntry.seedId,
+      weight: 1.35,
+      tracks: primaryEntry.tracks,
+      isCoreNeighbor: false,
+    },
+  ];
+
+  for (let i = primaryIdx + 1; i < rawSeedEntries.length; i++) {
+    const entry = rawSeedEntries[i];
+    if (!entry || !Array.isArray(entry.tracks) || entry.tracks.length === 0) continue;
+    if (isCohesiveExpansionMix(entry.tracks, primaryEntry.tracks)) {
+      seedMixes.push({
+        seedId: entry.seedId,
+        weight: 0.85,
+        tracks: entry.tracks,
+        isCoreNeighbor: false,
+      });
+    }
+  }
+
+  return seedMixes;
+}
+
 export function isLowQualityEndlessCandidate(track, userBlockTracks = []) {
   if (!track) return true;
   const text = `${track.title || ''} ${track.channel || track.artist || ''}`.toLowerCase();
@@ -317,7 +355,14 @@ export function pickNextEndlessCandidate({
     if (a) sessionArtistCounts.set(a, (sessionArtistCounts.get(a) || 0) + 1);
   }
 
-  const primaryMix = seedMixes.find((m) => !m?.isCoreNeighbor)?.tracks || seedMixes[0]?.tracks || [];
+  const detectedPrimaryIdx = seedMixes.findIndex(
+    (m) => m && !m.isCoreNeighbor && Array.isArray(m.tracks) && m.tracks.length > 0
+  );
+  const primaryMixIdx = detectedPrimaryIdx >= 0 ? detectedPrimaryIdx : 0;
+  const userSeedMixCount = seedMixes.filter(
+    (m) => m && !m.isCoreNeighbor && Array.isArray(m.tracks) && m.tracks.length > 0
+  ).length;
+  const primaryMix = seedMixes[primaryMixIdx]?.tracks || [];
   const allowedScripts = buildAllowedScripts(userBlockTracks, primaryMix);
   const userAllowsVersionTag = (userBlockTracks || []).some((u) => /\bver\.?\b/i.test(u?.title || ''));
 
@@ -329,6 +374,7 @@ export function pickNextEndlessCandidate({
     if (!mix || !Array.isArray(mix.tracks)) return;
     const weight = Number.isFinite(mix.weight) ? mix.weight : 1;
     const isUserMix = !mix.isCoreNeighbor;
+    const isPrimaryMix = mixIdx === primaryMixIdx;
     const seenVidsInMix = new Set();
 
     mix.tracks.forEach((track, itemIdx) => {
@@ -357,6 +403,10 @@ export function pickNextEndlessCandidate({
       if (existing) {
         existing.hitMixIndices.add(mixIdx);
         if (isUserMix) existing.inUserSeedMix = true;
+        if (isPrimaryMix) {
+          existing.inPrimaryMix = true;
+          existing.primaryRank = Math.min(existing.primaryRank, rank);
+        }
         existing.bestRank = Math.min(existing.bestRank, rank);
         existing.rankScoreSum += rankContrib;
       } else {
@@ -364,6 +414,8 @@ export function pickNextEndlessCandidate({
           track,
           hitMixIndices: new Set([mixIdx]),
           inUserSeedMix: isUserMix,
+          inPrimaryMix: isPrimaryMix,
+          primaryRank: isPrimaryMix ? rank : Infinity,
           bestRank: rank,
           rankScoreSum: rankContrib,
         });
@@ -383,9 +435,13 @@ export function pickNextEndlessCandidate({
     let score = rankScoreSum;
     score += (hitCount - 1) * 45;
     score += (artistMixCount - 1) * 28;
+    if (entry.inPrimaryMix) {
+      score += 24;
+      if (entry.primaryRank < 15) score += 10;
+    }
     if (entry.inUserSeedMix) score += 22;
     if (artist && artistInUserSeedMix.has(artist)) score += 16;
-    if (seedMixes.length >= 2 && hitCount === 1 && artistMixCount === 1) score -= 30;
+    if (userSeedMixCount >= 2 && hitCount === 1 && artistMixCount === 1) score -= 30;
 
     const candScripts = detectNonLatinScripts(`${track.title || ''} ${track.channel || track.artist || ''}`);
     for (const sc of candScripts) {

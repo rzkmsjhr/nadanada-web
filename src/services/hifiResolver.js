@@ -454,8 +454,8 @@ export async function resolveHifiForTrack(
         return preserved;
       }
 
-      // Deterministic no-match: safe to cache in sessionUnmatchedSet
-      if (!ignoreBlacklist) {
+      // Deterministic no-match: blacklist only when fallback providers were healthy (not degraded)
+      if (!ignoreBlacklist && !res?.degraded) {
         if (idKey) sessionUnmatchedSet.add(idKey);
         if (textKey) sessionUnmatchedSet.add(textKey);
       }

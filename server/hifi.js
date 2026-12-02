@@ -249,20 +249,25 @@ function setBoundedMapEntry(map, key, val, maxEntries) {
 }
 
 function getUnmatchedCache(key) {
-  if (!key) return false;
+  if (!key) return null;
   const entry = unmatchedTrackCache.get(key);
-  if (!entry) return false;
+  if (!entry) return null;
   const expiresAt = typeof entry === 'number' ? entry + UNMATCHED_TTL_MS : Number(entry.expiresAt) || 0;
   if (Date.now() > expiresAt) {
     unmatchedTrackCache.delete(key);
-    return false;
+    return null;
   }
-  return true;
+  return { degraded: typeof entry === 'object' ? Boolean(entry.degraded) : false };
 }
 
-function markUnmatchedCache(key, ttlMs = UNMATCHED_TTL_MS) {
+function markUnmatchedCache(key, ttlMs = UNMATCHED_TTL_MS, degraded = false) {
   const cleanTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : UNMATCHED_TTL_MS;
-  setBoundedMapEntry(unmatchedTrackCache, key, { expiresAt: Date.now() + cleanTtl }, UNMATCHED_CACHE_MAX);
+  setBoundedMapEntry(
+    unmatchedTrackCache,
+    key,
+    { expiresAt: Date.now() + cleanTtl, degraded: Boolean(degraded) },
+    UNMATCHED_CACHE_MAX
+  );
 }
 
 function getResolvedCache(key) {
@@ -547,7 +552,7 @@ export async function searchMonochrome(query, searchType = 'song') {
       const res = await fetchWithTimeout(
         `${TRACKS_BASE_URL}/search/releases?q=${encodeURIComponent(clean)}&limit=25`,
         { headers },
-        2500
+        4500
       );
       if (!res.ok) {
         recordMonochromeFailure(res.status === 429);
@@ -584,7 +589,7 @@ export async function searchMonochrome(query, searchType = 'song') {
     const res = await fetchWithTimeout(
       `${TRACKS_BASE_URL}/search/tracks?q=${encodeURIComponent(clean)}&limit=25`,
       { headers },
-      2500
+      4500
     );
     if (!res.ok) {
       recordMonochromeFailure(res.status === 429);
@@ -708,7 +713,7 @@ async function searchHiCnPlatform(platform, query, size = 12) {
       const res = await fetchWithTimeout(
         KUWO_SEARCH_URL,
         { method: 'POST', headers: makeEphemeralHeaders(), body },
-        4000
+        5000
       );
       if (!res.ok) {
         lastErr = `HTTP ${res.status} from ${platform} search`;
@@ -1063,7 +1068,7 @@ async function fetchMonochromeRaw(query) {
     const res = await fetchWithTimeout(
       `${TRACKS_BASE_URL}/search?q=${encodeURIComponent(query)}&limit=12`,
       { headers: { 'User-Agent': CHROME_130_UA, Accept: 'application/json' } },
-      2500
+      4500
     );
     if (res.status === 429) {
       recordMonochromeFailure(true);
@@ -1180,8 +1185,14 @@ export async function resolveHifiTrack({
     let fallbackCached = null;
     if (!forceRefresh) {
       for (const cacheKey of [idKey, textKey].filter(Boolean)) {
-        if (getUnmatchedCache(cacheKey)) {
-          return { matched: false, transient: false, reason: 'Cached unmatched track' };
+        const unmatchedEntry = getUnmatchedCache(cacheKey);
+        if (unmatchedEntry) {
+          return {
+            matched: false,
+            transient: false,
+            degraded: Boolean(unmatchedEntry.degraded),
+            reason: 'Cached unmatched track',
+          };
         }
         const cached = getResolvedCache(cacheKey);
         if (cached) {
@@ -1641,13 +1652,20 @@ export async function resolveHifiTrack({
 
     // 5. Only cache deterministic no-match when at least one search succeeded and no transient errors happened
     if (anyProviderSucceeded && !hadTransientError) {
-      const missTtlMs =
+      const isDegraded = Boolean(
         wyyDegraded || monoDegraded || isHiCnInCooldown('wyy') || isMonochromeInCooldown()
-          ? UNMATCHED_DEGRADED_TTL_MS
-          : UNMATCHED_TTL_MS;
-      if (idKey) markUnmatchedCache(idKey, missTtlMs);
-      markUnmatchedCache(textKey, missTtlMs);
-      return { matched: false, transient: false, reason: 'No matching Hi-Fi FLAC track found' };
+      );
+      const missTtlMs = isDegraded ? UNMATCHED_DEGRADED_TTL_MS : UNMATCHED_TTL_MS;
+      if (idKey) markUnmatchedCache(idKey, missTtlMs, isDegraded);
+      markUnmatchedCache(textKey, missTtlMs, isDegraded);
+      return {
+        matched: false,
+        transient: false,
+        degraded: isDegraded,
+        reason: isDegraded
+          ? 'No Hi-Fi match on healthy providers (fallback providers degraded)'
+          : 'No matching Hi-Fi FLAC track found',
+      };
     }
 
     return {

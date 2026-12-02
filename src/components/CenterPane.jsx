@@ -16,7 +16,8 @@ import {
   MoreHorizontal,
 } from 'lucide-react';
 import { isTrackInQueue, isVideoTrack } from '../utils/queueUtils';
-import { isTabHidden } from '../utils/videoPlayback';
+import { isDocumentHidden } from '../utils/videoPlayback';
+import { doesYouTubePlayerMatchTrack } from '../utils/playbackWatchdog';
 import { formatTrackDuration } from '../services/hifiResolver';
 import { resolveDisplayAlbumTitle } from '../utils/albumMetadata';
 
@@ -308,6 +309,8 @@ function DeckMediaLayer({
   const ytHasStartedRef = useRef(false);
   const deckSongRef = useRef(deckSong);
   deckSongRef.current = deckSong;
+  const playerRef = useRef(player);
+  playerRef.current = player;
 
   const ytOpts = useMemo(
     () => ({
@@ -457,7 +460,7 @@ function DeckMediaLayer({
   useEffect(() => {
     ytHasStartedRef.current = false;
     if (!hasValidVideo || !isActiveDeck || deckSong?._bgAudioFailed) return undefined;
-    const hiddenNow = isTabHidden();
+    const hiddenNow = isDocumentHidden();
     const waitMs = hiddenNow ? 3500 : 9000;
     const timer = setTimeout(() => {
       const liveSong = deckSongRef.current;
@@ -466,7 +469,7 @@ function DeckMediaLayer({
         !isActiveDeckRef.current ||
         !liveSong ||
         liveSong._bgAudioFailed ||
-        !player.isPlayingRef?.current
+        !playerRef.current?.isPlayingRef?.current
       ) {
         return;
       }
@@ -479,11 +482,11 @@ function DeckMediaLayer({
           resumeSecs = Math.max(resumeSecs, Math.floor(yt.getCurrentTime?.() || resumeSecs));
         }
       } catch {}
-      if (ytState === 1 || (!isTabHidden() && ytState === 3)) {
+      if (ytState === 1 || (!isDocumentHidden() && ytState === 3)) {
         return;
       }
       if (ytState !== 1) {
-        player.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
+        playerRef.current?.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
       }
     }, waitMs);
     return () => clearTimeout(timer);
@@ -491,17 +494,18 @@ function DeckMediaLayer({
 
   useEffect(() => {
     if (!hasValidVideo) return undefined;
+    const p = playerRef.current;
     if (ytRef.current && isActiveDeck) {
       try {
         ytRef.current.unMute?.();
-        if (!player.isCrossfading) player.syncActiveDeckVolume(deckIdx);
-        if (player.isPlayingRef?.current || player.isCrossfading || player.isRecoveringRef?.current) {
+        if (!p?.isCrossfading) p?.syncActiveDeckVolume(deckIdx);
+        if (p?.isPlayingRef?.current || p?.isCrossfading || p?.isRecoveringRef?.current) {
           ytRef.current.playVideo?.();
         }
       } catch {}
     }
     return undefined;
-  }, [isActiveDeck, hasValidVideo, deckSong?.id, deckSong?._recoveryNonce, deckIdx, player, ytRef]);
+  }, [isActiveDeck, hasValidVideo, deckSong?.id, deckSong?._recoveryNonce, deckIdx]);
 
   useEffect(() => {
     if (hasValidVideo) return undefined;
@@ -660,7 +664,7 @@ function DeckMediaLayer({
                   return;
                 }
                 if (
-                  isTabHidden() &&
+                  isDocumentHidden() &&
                   (player.isPlayingRef?.current || isCrossfadingRef.current) &&
                   !deckSongRef.current?._bgAudioFailed
                 ) {
@@ -680,7 +684,13 @@ function DeckMediaLayer({
               } else if (e.data === 3) {
                 player.setIsBuffering(true);
               } else if (e.data === 0) {
-                player.handleTrackEnd(deckIdx);
+                let loadedYtId = '';
+                try {
+                  loadedYtId = e.target?.getVideoData?.()?.video_id || '';
+                } catch {}
+                if (doesYouTubePlayerMatchTrack(loadedYtId, videoId)) {
+                  player.handleTrackEnd(deckIdx);
+                }
               }
             }}
             onError={(e) => player.handleYouTubeError(deckIdx, e.data)}

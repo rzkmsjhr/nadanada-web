@@ -11,11 +11,64 @@ export const YT_END_OVERSHOOT_GRACE_MS = 2500;
 export const YT_NEAR_END_STALL_TIMEOUT_MS = 2000;
 export const YT_HIDDEN_STALL_TIMEOUT_MS = 3500;
 
-export function classifyAudioEnded({ currentSrc = '', currentTime = 0, duration = 0 } = {}) {
+export function resolveEffectiveAudioDuration(audioDuration, expectedDuration) {
+  const aDur = Number(audioDuration);
+  const eDur = Number(expectedDuration);
+  if (Number.isFinite(eDur) && eDur > 20 && Number.isFinite(aDur) && aDur > 0 && aDur < eDur * 0.75) {
+    return eDur;
+  }
+  if (Number.isFinite(aDur) && aDur > 0) return aDur;
+  if (Number.isFinite(eDur) && eDur > 0) return eDur;
+  return 0;
+}
+
+export function doesAudioSrcMatchTrack(currentSrc = '', expectedUrl = '') {
+  const cur = String(currentSrc || '').trim();
+  const exp = String(expectedUrl || '').trim();
+  if (!cur || !exp) return true;
+  if (cur.startsWith('data:audio/wav')) return false;
+  try {
+    const uCur = new URL(cur, 'http://localhost');
+    const uExp = new URL(exp, 'http://localhost');
+    if (uCur.pathname !== uExp.pathname) return false;
+    if (uExp.searchParams.has('id') || uCur.searchParams.has('id')) {
+      return (uCur.searchParams.get('id') || '') === (uExp.searchParams.get('id') || '');
+    }
+    if (uExp.searchParams.has('videoId') || uCur.searchParams.has('videoId')) {
+      return (uCur.searchParams.get('videoId') || '') === (uExp.searchParams.get('videoId') || '');
+    }
+    return true;
+  } catch {
+    const strip = (s) =>
+      String(s || '')
+        .replace(/([?&])(retry|t)=[^&]*/g, '')
+        .replace(/[?&]+$/, '');
+    return cur.includes(strip(exp));
+  }
+}
+
+export function doesYouTubePlayerMatchTrack(loadedVideoId = '', expectedVideoId = '') {
+  const loaded = String(loadedVideoId || '').trim();
+  const expected = String(expectedVideoId || '').trim();
+  if (!loaded || !expected) return true;
+  return loaded === expected;
+}
+
+export function classifyAudioEnded({
+  currentSrc = '',
+  expectedUrl = '',
+  currentTime = 0,
+  duration = 0,
+  expectedDuration = 0,
+} = {}) {
   if (String(currentSrc || '').startsWith('data:audio/wav')) {
     return 'ignore';
   }
-  if (Number.isFinite(duration) && duration > 15 && Number(currentTime || 0) < duration - 8) {
+  if (expectedUrl && currentSrc && !doesAudioSrcMatchTrack(currentSrc, expectedUrl)) {
+    return 'ignore';
+  }
+  const effDur = resolveEffectiveAudioDuration(duration, expectedDuration);
+  if (Number.isFinite(effDur) && effDur > 15 && Number(currentTime || 0) < effDur - 8) {
     return 'premature_eof';
   }
   return 'ended';

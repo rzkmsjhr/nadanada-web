@@ -19,6 +19,10 @@ export function isTabHidden(doc = typeof document !== 'undefined' ? document : n
   return false;
 }
 
+export function isDocumentHidden(doc = typeof document !== 'undefined' ? document : null) {
+  return Boolean(doc && doc.visibilityState === 'hidden');
+}
+
 export function buildVideoAudioStreamUrl(track, { skipHifi = false } = {}) {
   const videoId = extractVideoId(track);
   if (!videoId) return null;
