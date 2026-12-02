@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Disc } from 'lucide-react';
-import { getOptimizedThumbnail } from './SpinningVinyl';
+import { buildArtworkModalSources } from '../utils/artworkUrl';
 
 export default function AlbumArtDisplay({ song, subtext }) {
   const [isLoaded, setIsLoaded] = useState(false);
@@ -8,27 +8,12 @@ export default function AlbumArtDisplay({ song, subtext }) {
   const [srcIndex, setSrcIndex] = useState(0);
 
   const rawThumb = song?.thumbnail;
-  const optimizedThumb = getOptimizedThumbnail(rawThumb) || rawThumb;
 
-  // Generate candidate source URLs in order of preference:
-  // 1. Optimized thumbnail (800x800 for googleusercontent, raw for tidal/monochrome)
-  // 2. If it's a YouTube thumbnail with hqdefault/mqdefault, try maxresdefault first
-  // 3. Fallback to raw thumbnail / hqdefault
-  const sources = useMemo(() => {
-    if (!rawThumb) return [];
-    const list = [];
-    if (rawThumb.includes('i.ytimg.com')) {
-      const maxres = rawThumb.replace(/(?:hq|mq|sd|default)\.jpg/i, 'maxresdefault.jpg');
-      if (maxres !== rawThumb) list.push(maxres);
-      list.push(rawThumb);
-      const hq = rawThumb.replace(/(?:maxresdefault|mqdefault|sddefault|default)\.jpg/i, 'hqdefault.jpg');
-      if (!list.includes(hq)) list.push(hq);
-    } else {
-      if (optimizedThumb) list.push(optimizedThumb);
-      if (rawThumb && rawThumb !== optimizedThumb) list.push(rawThumb);
-    }
-    return list;
-  }, [rawThumb, optimizedThumb]);
+  // Generate candidate source URLs in order of preference (uncropped Google CDN or maxres YouTube).
+  const sources = useMemo(
+    () => buildArtworkModalSources({ song }),
+    [rawThumb]
+  );
 
   const activeSrc = sources[srcIndex] || null;
 
@@ -113,10 +98,10 @@ export default function AlbumArtDisplay({ song, subtext }) {
               onLoad={handleLoad}
               onError={handleError}
               style={{
-                height: '88%',
-                maxHeight: '92%',
+                width: 'auto',
+                height: 'auto',
+                maxHeight: '90%',
                 maxWidth: '92%',
-                aspectRatio: '1 / 1',
                 objectFit: 'contain',
                 borderRadius: '14px',
                 boxShadow: '0 20px 50px rgba(0, 0, 0, 0.75), 0 4px 16px rgba(0, 0, 0, 0.5)',

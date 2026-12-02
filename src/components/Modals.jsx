@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Disc, Sparkles, Download, Keyboard } from 'lucide-react';
-import { getOptimizedThumbnail } from './SpinningVinyl';
+import { buildArtworkModalSources } from '../utils/artworkUrl';
 
 const CROSSFADE_STEPS = [0, 2, 3, 4, 5, 6];
 
@@ -428,37 +428,10 @@ export function ImportPlaylistModal({
 export function ArtworkModal({ isOpen, song, albumInfo, artist = null, onClose }) {
   const [srcIdx, setSrcIdx] = useState(0);
 
-  const sources = useMemo(() => {
-    const list = [];
-    const pushUnique = (u) => {
-      if (u && !list.includes(u)) list.push(u);
-    };
-
-    if (artist) {
-      const rawUrls = [artist.avatar, artist.background_image].filter(Boolean);
-      for (const raw of rawUrls) {
-        const opt = getOptimizedThumbnail(raw);
-        if (opt && opt !== raw) pushUnique(opt);
-        pushUnique(raw);
-      }
-      return list;
-    }
-
-    const raw = song?.thumbnail;
-    if (!raw) return list;
-    const opt = getOptimizedThumbnail(raw) || raw;
-    if (raw.includes('i.ytimg.com')) {
-      const maxres = raw.replace(/(?:hq|mq|sd|default)\.jpg/i, 'maxresdefault.jpg');
-      if (maxres !== raw) pushUnique(maxres);
-      pushUnique(raw);
-      const hq = raw.replace(/(?:maxresdefault|mqdefault|sddefault|default)\.jpg/i, 'hqdefault.jpg');
-      pushUnique(hq);
-    } else {
-      if (opt) pushUnique(opt);
-      pushUnique(raw);
-    }
-    return list;
-  }, [song?.thumbnail, artist?.avatar, artist?.background_image]);
+  const sources = useMemo(
+    () => buildArtworkModalSources({ song, artist }),
+    [song?.thumbnail, artist?.avatar, artist?.background_image]
+  );
 
   useEffect(() => {
     setSrcIdx(0);
@@ -490,7 +463,7 @@ export function ArtworkModal({ isOpen, song, albumInfo, artist = null, onClose }
     >
       <div
         className="modal-card"
-        style={{ width: 'auto', maxWidth: 'min(560px, 92vw)' }}
+        style={{ width: 'auto', minWidth: 'min(300px, 92vw)', maxWidth: 'min(760px, 92vw)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="card-bar">
@@ -508,18 +481,21 @@ export function ArtworkModal({ isOpen, song, albumInfo, artist = null, onClose }
                 if (srcIdx + 1 < sources.length) setSrcIdx((i) => i + 1);
               }}
               style={{
-                width: 'min(526px, 68vh, calc(92vw - 34px))',
-                aspectRatio: '1 / 1',
-                objectFit: 'cover',
+                display: 'block',
+                width: 'auto',
+                height: 'auto',
+                maxWidth: 'min(720px, calc(92vw - 34px))',
+                maxHeight: 'min(72vh, 620px)',
+                objectFit: 'contain',
+                margin: '0 auto',
                 border: '1px solid var(--border)',
                 borderRadius: 'var(--radius)',
-                display: 'block',
               }}
             />
           ) : (
             <div
               style={{
-                width: 'min(526px, 68vh, calc(92vw - 34px))',
+                width: 'min(360px, calc(92vw - 34px))',
                 aspectRatio: '1 / 1',
                 background: 'var(--surface-alt)',
                 border: '1px solid var(--border)',
