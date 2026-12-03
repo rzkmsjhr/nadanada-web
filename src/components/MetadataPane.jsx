@@ -323,11 +323,13 @@ export default function MetadataPane({
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onOpenAlbum({
-                                  id: s.album_playlist_id || s.album_id,
+                                  id: s.album_id || s.album_playlist_id || null,
+                                  album_browse_id: s.album_id || null,
                                   title: s.album,
                                   channel: s.artist || artistDetails?.name,
                                   first_video_id: s.id,
                                   source: 'youtube',
+                                  isTrackAlbumLink: true,
                                 });
                               }}
                             >
@@ -499,10 +501,17 @@ export default function MetadataPane({
                           className="inline-link"
                           onClick={() =>
                             onOpenAlbum({
-                              id: albumInfo?.albumPlaylistId || null,
+                              id:
+                                currentSong?.album_browse_id ||
+                                albumInfo?.albumBrowseId ||
+                                albumInfo?.albumPlaylistId ||
+                                null,
+                              album_browse_id:
+                                currentSong?.album_browse_id || albumInfo?.albumBrowseId || null,
                               title: albumLabel,
                               channel: artistLabel,
                               first_video_id: currentSong.id,
+                              isTrackAlbumLink: true,
                             })
                           }
                         >

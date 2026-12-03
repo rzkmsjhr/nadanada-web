@@ -186,6 +186,85 @@ function cleanSpotifyTitle(title = '') {
 }
 
 /**
+ * Extract album title and MPREb_ browseId from YTM flex/byline runs.
+ */
+export function extractAlbumFromRuns(runs = []) {
+  if (!Array.isArray(runs) || runs.length === 0) {
+    return { album: null, albumBrowseId: null };
+  }
+  for (const run of runs) {
+    const browse = run?.navigationEndpoint?.browseEndpoint;
+    const browseId = browse?.browseId ? String(browse.browseId).trim() : '';
+    const pageType =
+      browse?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType || '';
+    if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' || browseId.startsWith('MPREb_')) {
+      const album = String(run?.text || '').trim() || null;
+      return {
+        album,
+        albumBrowseId: browseId.startsWith('MPREb_') ? browseId : null,
+      };
+    }
+  }
+  return { album: null, albumBrowseId: null };
+}
+
+/**
+ * Extract the audio OLAK5uy_ playlistId embedded inside a YTM album browse (MPREb_) payload.
+ */
+export function extractAudioPlaylistIdFromAlbumBrowse(data) {
+  if (!data || typeof data !== 'object') return null;
+
+  const shelves = [
+    ...(data?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer?.contents || []),
+    ...(data?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer
+      ?.contents || []),
+  ];
+
+  for (const section of shelves) {
+    const shelfItems =
+      section?.musicShelfRenderer?.contents || section?.musicPlaylistShelfRenderer?.contents || [];
+    for (const item of shelfItems) {
+      const r = item?.musicResponsiveListItemRenderer;
+      if (!r) continue;
+      const playWatchPid =
+        r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer
+          ?.playNavigationEndpoint?.watchEndpoint?.playlistId;
+      if (typeof playWatchPid === 'string' && playWatchPid.startsWith('OLAK5uy_')) {
+        return playWatchPid;
+      }
+      const titleWatchPid =
+        r.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+          ?.navigationEndpoint?.watchEndpoint?.playlistId;
+      if (typeof titleWatchPid === 'string' && titleWatchPid.startsWith('OLAK5uy_')) {
+        return titleWatchPid;
+      }
+    }
+  }
+
+  const hdr =
+    data?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+      ?.sectionListRenderer?.contents?.[0]?.musicResponsiveHeaderRenderer ||
+    data?.header?.musicDetailHeaderRenderer ||
+    null;
+  const headerButtons = [
+    ...(hdr?.buttons || []),
+    ...(hdr?.actions || []),
+  ];
+  for (const btn of headerButtons) {
+    const ep =
+      btn?.musicPlayButtonRenderer?.playNavigationEndpoint ||
+      btn?.buttonRenderer?.navigationEndpoint ||
+      null;
+    const pid = ep?.watchPlaylistEndpoint?.playlistId || ep?.watchEndpoint?.playlistId || '';
+    if (typeof pid === 'string' && pid.startsWith('OLAK5uy_')) {
+      return pid;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Pick the most relevant MUSIC_PAGE_TYPE_ARTIST browseId from YTM flex/byline runs.
  */
 export function extractArtistBrowseIdFromRuns(runs = [], preferredArtistName = '') {
@@ -266,16 +345,8 @@ function parseYtmItemWithType(r, defaultType = 'song') {
   const col1 = r.flexColumns?.[1]?.musicResponsiveListItemFlexColumnRenderer;
   const col1Runs = col1?.text?.runs || col1?.title?.runs || [];
 
-  let album = null;
-  for (const run of col1Runs) {
-    const pageType =
-      run.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs
-        ?.browseEndpointContextMusicConfig?.pageType;
-    if (pageType === 'MUSIC_PAGE_TYPE_ALBUM' && run.text?.trim()) {
-      album = run.text.trim();
-      break;
-    }
-  }
+  const { album: runAlbum, albumBrowseId } = extractAlbumFromRuns(col1Runs);
+  let album = runAlbum;
 
   const joinedMeta = col1Runs.map((x) => x.text || '').join('');
   const parts = joinedMeta.split(' • ').map((p) => p.trim()).filter(Boolean);
@@ -329,6 +400,7 @@ function parseYtmItemWithType(r, defaultType = 'song') {
     stream_url: null,
     source: null,
     album,
+    album_browse_id: albumBrowseId || null,
   };
 }
 
@@ -645,6 +717,7 @@ export async function getYouTubeMix(videoId) {
       const bylineRuns = r.longBylineText?.runs || r.shortBylineText?.runs || [];
       const channel = bylineRuns[0]?.text || '';
       const artistBrowseId = extractArtistBrowseIdFromRuns(bylineRuns, channel);
+      const albumMeta = extractAlbumFromRuns(bylineRuns);
       const duration = r.lengthText?.runs?.[0]?.text || r.lengthText?.simpleText || '';
       if (r.videoId !== videoId) {
         if (isKaraokeOrDerivative(title, channel, '')) continue;
@@ -659,6 +732,8 @@ export async function getYouTubeMix(videoId) {
         duration,
         channel,
         artist_browse_id: artistBrowseId,
+        album: albumMeta.album || null,
+        album_browse_id: albumMeta.albumBrowseId || null,
         is_playlist: false,
         item_type: inferVideoOrSongType(title, channel, 'song'),
         mix_rank: rank,
@@ -714,6 +789,55 @@ export async function getYouTubeMix(videoId) {
   return spaceOutArtistTracks(videos);
 }
 
+function extractYtmBrowseTracks(browsePayload, meta = {}) {
+  const {
+    headerTitle = '',
+    headerArtist = '',
+    headerArtistBrowseId = null,
+    headerThumb = '',
+    albumBrowseId = null,
+  } = meta;
+  const items =
+    browsePayload?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer
+      ?.contents?.[0]?.musicPlaylistShelfRenderer?.contents ||
+    browsePayload?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+      ?.sectionListRenderer?.contents?.[0]?.musicPlaylistShelfRenderer?.contents ||
+    browsePayload?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer
+      ?.contents?.[0]?.musicShelfRenderer?.contents ||
+    browsePayload?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+      ?.sectionListRenderer?.contents?.[0]?.musicShelfRenderer?.contents ||
+    [];
+
+  const tracks = [];
+  for (const item of items) {
+    if (tracks.length >= 200) break;
+    const parsed = parseYtmItemWithType(item?.musicResponsiveListItemRenderer, 'song');
+    if (!parsed) continue;
+    if (headerArtist && (!parsed.channel || parsed.channel === 'Unknown Artist')) {
+      parsed.channel = headerArtist;
+    }
+    if (!parsed.artist_browse_id && headerArtistBrowseId) {
+      if (!headerArtist || parsed.channel?.toLowerCase().includes(headerArtist.toLowerCase())) {
+        parsed.artist_browse_id = headerArtistBrowseId;
+      }
+    }
+    if (
+      headerTitle &&
+      (!parsed.album || (headerArtist && parsed.album.toLowerCase() === headerArtist.toLowerCase()))
+    ) {
+      parsed.album = headerTitle;
+    }
+    if (!parsed.thumbnail && headerThumb) {
+      parsed.thumbnail = headerThumb;
+    }
+    if (albumBrowseId && !parsed.album_browse_id) {
+      parsed.album_browse_id = albumBrowseId;
+    }
+    tracks.push(parsed);
+  }
+  return tracks;
+}
+
 export async function getYouTubePlaylist(playlistId, firstVideoId = '') {
   if (!playlistId) return [];
   try {
@@ -731,36 +855,28 @@ export async function getYouTubePlaylist(playlistId, firstVideoId = '') {
       hdr?.straplineTextOne?.runs || [],
       headerArtist
     );
-    const items =
-      data?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer?.contents?.[0]
-        ?.musicPlaylistShelfRenderer?.contents ||
-      data?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer
-        ?.contents?.[0]?.musicPlaylistShelfRenderer?.contents ||
-      data?.contents?.twoColumnBrowseResultsRenderer?.secondaryContents?.sectionListRenderer?.contents?.[0]
-        ?.musicShelfRenderer?.contents ||
-      [];
-    const tracks = [];
-    for (const item of items) {
-      if (tracks.length >= 200) break;
-      const parsed = parseYtmItemWithType(item.musicResponsiveListItemRenderer, 'song');
-      if (parsed) {
-        if (headerArtist && (!parsed.channel || parsed.channel === 'Unknown Artist')) {
-          parsed.channel = headerArtist;
-        }
-        if (!parsed.artist_browse_id && headerArtistBrowseId) {
-          if (!headerArtist || parsed.channel?.toLowerCase().includes(headerArtist.toLowerCase())) {
-            parsed.artist_browse_id = headerArtistBrowseId;
-          }
-        }
-        if (
-          headerTitle &&
-          (!parsed.album || (headerArtist && parsed.album.toLowerCase() === headerArtist.toLowerCase()))
-        ) {
-          parsed.album = headerTitle;
-        }
-        tracks.push(parsed);
+    const hdrThumbs = hdr?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+    const headerThumb = (hdrThumbs[hdrThumbs.length - 1] || hdrThumbs[0])?.url || '';
+    const meta = {
+      headerTitle,
+      headerArtist,
+      headerArtistBrowseId,
+      headerThumb,
+      albumBrowseId: browseId.startsWith('MPRE') ? browseId : null,
+    };
+
+    if (browseId.startsWith('MPRE')) {
+      const audioPlaylistId = extractAudioPlaylistIdFromAlbumBrowse(data);
+      if (audioPlaylistId) {
+        try {
+          const audioData = await ytmPost('browse', { browseId: `VL${audioPlaylistId}` });
+          const audioTracks = extractYtmBrowseTracks(audioData, meta);
+          if (audioTracks.length > 0) return audioTracks;
+        } catch {}
       }
     }
+
+    const tracks = extractYtmBrowseTracks(data, meta);
     if (tracks.length > 0) return tracks;
   } catch {}
 
@@ -1042,11 +1158,52 @@ export async function getKworbChart(region = 'id') {
 }
 
 export async function getVideoAlbumInfo(videoId) {
-  if (!videoId) return { album: '', artist: '', album_playlist_id: '' };
+  if (!videoId) return { album: '', artist: '', album_browse_id: '', album_playlist_id: '' };
 
   let album = '';
   let artist = '';
+  let albumBrowseId = '';
   let albumPlaylistId = '';
+
+  try {
+    const nextData = await ytmPost('next', { videoId });
+    const panelContents =
+      nextData?.contents?.singleColumnMusicWatchNextResultsRenderer?.tabbedRenderer
+        ?.watchNextTabbedResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.musicQueueRenderer
+        ?.content?.playlistPanelRenderer?.contents || [];
+    const panel =
+      panelContents.find((item) => item?.playlistPanelVideoRenderer?.videoId === videoId)
+        ?.playlistPanelVideoRenderer ||
+      panelContents[0]?.playlistPanelVideoRenderer ||
+      null;
+    const bylineRuns = panel?.longBylineText?.runs || panel?.shortBylineText?.runs || [];
+    const albumMeta = extractAlbumFromRuns(bylineRuns);
+    if (albumMeta.albumBrowseId) {
+      const artistRuns = [];
+      for (const run of bylineRuns) {
+        const txt = String(run?.text || '');
+        if (txt.includes('•') || txt.includes('·')) break;
+        artistRuns.push(txt);
+      }
+      const nextArtist = (
+        artistRuns.join('').trim() ||
+        (panel?.shortBylineText?.runs || []).map((r) => r.text || '').join('').trim()
+      )
+        .replace(/\s*-\s*Topic$/i, '')
+        .trim();
+      albumBrowseId = detachString(albumMeta.albumBrowseId);
+      if (albumMeta.album) album = detachString(albumMeta.album);
+      if (nextArtist) artist = detachString(nextArtist);
+      if (album && albumBrowseId) {
+        return {
+          album,
+          artist: artist || '',
+          album_browse_id: albumBrowseId,
+          album_playlist_id: '',
+        };
+      }
+    }
+  } catch {}
 
   try {
     const extracted = await htmlScrapeLimiter.run(async () => {
@@ -1106,16 +1263,19 @@ export async function getVideoAlbumInfo(videoId) {
     });
 
     if (extracted) {
-      album = extracted.album || '';
-      artist = extracted.artist || '';
+      if (!album) album = extracted.album || '';
+      if (!artist) artist = extracted.artist || '';
       albumPlaylistId = extracted.albumPlaylistId || '';
     }
   } catch {}
 
-  if (!album) {
+  if (!album || !albumBrowseId) {
     try {
       const searchRes = await searchYouTubeMusic(videoId, 'song');
-      if (searchRes[0]?.album) album = detachString(searchRes[0].album);
+      if (!album && searchRes[0]?.album) album = detachString(searchRes[0].album);
+      if (!albumBrowseId && searchRes[0]?.album_browse_id) {
+        albumBrowseId = detachString(searchRes[0].album_browse_id);
+      }
       if (!artist && searchRes[0]?.channel) artist = detachString(searchRes[0].channel);
     } catch {}
   }
@@ -1123,6 +1283,7 @@ export async function getVideoAlbumInfo(videoId) {
   return {
     album: album || '',
     artist: artist || '',
+    album_browse_id: albumBrowseId || '',
     album_playlist_id: albumPlaylistId || '',
   };
 }

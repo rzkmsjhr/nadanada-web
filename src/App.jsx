@@ -45,7 +45,11 @@ import {
   mergeSessionTrackOverrides,
   resolveSessionAfterClearAll,
 } from './utils/collectionSession';
-import { buildAlbumLibraryName, isAlbumTracklistView } from './utils/albumMetadata';
+import {
+  buildAlbumLibraryName,
+  isAlbumTracklistView,
+  pickBestAlbumSearchMatch,
+} from './utils/albumMetadata';
 import { findMatchingSavedPlaylistId } from './utils/libraryOrder';
 import LibraryPane from './components/LibraryPane';
 import CenterPane from './components/CenterPane';
@@ -1217,9 +1221,14 @@ export default function App() {
     setShowSearch(false);
     resetSearchState();
     setCenterMode('album');
+    const cleanArtist = String(albumItem.channel || albumItem.artist || '')
+      .replace(/\s*-\s*Topic$/i, '')
+      .trim();
     setActiveAlbumTitle(albumItem.title || 'Album');
-    setActiveAlbumArtist(String(albumItem.channel || albumItem.artist || '').replace(/\s*-\s*Topic$/i, '').trim());
-    setActiveAlbumKey(String(albumItem.id || albumItem.first_video_id || albumItem.title || 'album'));
+    setActiveAlbumArtist(cleanArtist);
+    setActiveAlbumKey(
+      String(albumItem.album_browse_id || albumItem.id || albumItem.first_video_id || albumItem.title || 'album')
+    );
     setIsAlbumLoading(true);
     setAlbumTracks([]);
 
@@ -1227,23 +1236,71 @@ export default function App() {
       let tracks = [];
       if (albumItem.source === 'monochrome' && albumItem.id) {
         tracks = await api.getMonochromeAlbum(albumItem.id);
-      } else if (albumItem.id) {
-        tracks = await api.getYouTubePlaylist(albumItem.id, albumItem.first_video_id || '');
-      } else if (albumItem.first_video_id) {
-        const info = await api.getVideoAlbumInfo(albumItem.first_video_id);
-        if (info?.album) setActiveAlbumTitle(info.album);
-        if (info?.artist) {
-          const infoArtist = String(info.artist).replace(/\s*-\s*Topic$/i, '').trim();
-          setActiveAlbumArtist((prev) => prev || infoArtist);
+      } else if (!albumItem.isTrackAlbumLink) {
+        if (albumItem.id) {
+          tracks = await api.getYouTubePlaylist(albumItem.id, albumItem.first_video_id || '');
+        } else if (albumItem.first_video_id) {
+          const info = await api.getVideoAlbumInfo(albumItem.first_video_id);
+          if (info?.album) setActiveAlbumTitle(info.album);
+          if (info?.artist) {
+            const infoArtist = String(info.artist).replace(/\s*-\s*Topic$/i, '').trim();
+            setActiveAlbumArtist((prev) => prev || infoArtist);
+          }
+          const directId = info?.album_browse_id || info?.album_playlist_id;
+          if (directId) {
+            tracks = await api.getYouTubePlaylist(directId, albumItem.first_video_id);
+          }
         }
-        if (info?.album_playlist_id) {
-          tracks = await api.getYouTubePlaylist(info.album_playlist_id, albumItem.first_video_id);
+        if (tracks.length === 0 && albumItem.title) {
+          const found = await api.searchYouTube(`${albumItem.title} ${cleanArtist}`.trim(), 'album');
+          if (found[0]?.id) {
+            tracks = await api.getYouTubePlaylist(found[0].id, found[0].first_video_id || '');
+          }
         }
-      }
-      if (tracks.length === 0 && albumItem.title) {
-        const found = await api.searchYouTube(`${albumItem.title} ${albumItem.channel || ''}`, 'album');
-        if (found[0]?.id) {
-          tracks = await api.getYouTubePlaylist(found[0].id, found[0].first_video_id || '');
+      } else {
+        const browseCand = String(albumItem.album_browse_id || '').trim();
+        const idCand = String(albumItem.id || '').trim();
+        const mprebId = browseCand.startsWith('MPRE')
+          ? browseCand
+          : idCand.startsWith('MPRE')
+            ? idCand
+            : null;
+        let effectiveTitle = String(albumItem.title || '').trim();
+        let effectiveArtist = cleanArtist;
+        let fallbackPlaylistId = idCand && !idCand.startsWith('MPRE') ? idCand : null;
+
+        if (mprebId) {
+          tracks = await api.getYouTubePlaylist(mprebId, albumItem.first_video_id || '');
+        }
+        if (tracks.length === 0 && albumItem.first_video_id && !mprebId) {
+          const info = await api.getVideoAlbumInfo(albumItem.first_video_id);
+          if (info?.album && !effectiveTitle) {
+            effectiveTitle = String(info.album).trim();
+            setActiveAlbumTitle(effectiveTitle);
+          }
+          if (info?.artist && !effectiveArtist) {
+            effectiveArtist = String(info.artist).replace(/\s*-\s*Topic$/i, '').trim();
+            setActiveAlbumArtist((prev) => prev || effectiveArtist);
+          }
+          if (info?.album_browse_id && String(info.album_browse_id).startsWith('MPRE')) {
+            tracks = await api.getYouTubePlaylist(info.album_browse_id, albumItem.first_video_id);
+          }
+          if (!fallbackPlaylistId && info?.album_playlist_id) {
+            fallbackPlaylistId = info.album_playlist_id;
+          }
+        }
+        if (tracks.length === 0 && effectiveTitle) {
+          const found = await api.searchYouTube(`${effectiveTitle} ${effectiveArtist}`.trim(), 'album');
+          const matched = pickBestAlbumSearchMatch(found, effectiveTitle, effectiveArtist);
+          if (matched?.id) {
+            tracks = await api.getYouTubePlaylist(matched.id, matched.first_video_id || '');
+            if (tracks.length > 0 && matched.title) {
+              setActiveAlbumTitle(matched.title);
+            }
+          }
+        }
+        if (tracks.length === 0 && fallbackPlaylistId) {
+          tracks = await api.getYouTubePlaylist(fallbackPlaylistId, albumItem.first_video_id || '');
         }
       }
       if (

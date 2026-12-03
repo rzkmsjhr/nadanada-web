@@ -11,7 +11,7 @@ const LEGACY_STORAGE_KEYS = [
   'mysongs-hifi-cache-v18',
 ];
 const YT_OVERRIDE_KEY = 'mysongs-user-youtube-overrides';
-const ALBUM_CACHE_KEY = 'mysongs-album-cache-v2';
+const ALBUM_CACHE_KEY = 'mysongs-album-cache-v3';
 const MAX_CACHE_ENTRIES = 3000;
 const DIRECT_URL_FRESH_MS = 12 * 60 * 1000;
 

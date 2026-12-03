@@ -166,3 +166,116 @@ export function isAlbumTracklistView({
   if (!plName || !plName.includes(sharedAlbumNorm)) return false;
   return resolvedCount === songCount || resolvedCount >= Math.ceil(songCount * 0.8);
 }
+
+const EDITION_SUFFIX_REGEX =
+  /\s*[\(\[]\s*(?:deluxe|expanded|special|anniversary|collector'?s|standard|complete|explicit|clean|bonus\s+track|remaster(?:ed)?|mono|stereo|reissue|edition|version|\d{4}\s+remaster)[^\)\]]*[\)\]]\s*/gi;
+
+function normalizeAlbumCompareText(raw) {
+  return String(raw || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripAlbumEditionSuffix(raw) {
+  return String(raw || '').replace(EDITION_SUFFIX_REGEX, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function artistNamesMatch(candArtist, targetArtist) {
+  const normCand = normalizeAlbumCompareText(candArtist);
+  const normTarget = normalizeAlbumCompareText(targetArtist);
+  if (!normTarget) return { matched: true, bonus: 0 };
+  if (!normCand) return { matched: false, bonus: 0 };
+  if (normCand === normTarget) return { matched: true, bonus: 60 };
+  if (
+    (normCand.length >= 3 && normTarget.includes(normCand)) ||
+    (normTarget.length >= 3 && normCand.includes(normTarget))
+  ) {
+    return { matched: true, bonus: 40 };
+  }
+  const candTokens = normCand.split(' ').filter((t) => t.length >= 2);
+  const targetTokens = normTarget.split(' ').filter((t) => t.length >= 2);
+  if (
+    candTokens.length > 0 &&
+    targetTokens.length > 0 &&
+    candTokens.some((t) => targetTokens.includes(t))
+  ) {
+    return { matched: true, bonus: 25 };
+  }
+  return { matched: false, bonus: 0 };
+}
+
+/**
+ * Pick the strongest YouTube Music album search candidate matching a track's
+ * album title and artist, preferring full Albums over Singles when appropriate.
+ */
+export function pickBestAlbumSearchMatch(candidates = [], targetAlbum = '', targetArtist = '') {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  const targetFullNorm = normalizeAlbumCompareText(targetAlbum);
+  const targetBaseNorm = normalizeAlbumCompareText(stripAlbumEditionSuffix(targetAlbum));
+  if (!targetFullNorm && !targetBaseNorm) return null;
+
+  const cleanTargetArtist = cleanArtistLabel(targetArtist) || String(targetArtist || '').trim();
+  const editionKeywords = ['deluxe', 'live', 'acoustic', 'expanded', 'anniversary'];
+
+  let best = null;
+  let bestScore = -Infinity;
+
+  for (const cand of candidates) {
+    if (!cand?.id) continue;
+    const candTitle = String(cand.title || '').trim();
+    const candFullNorm = normalizeAlbumCompareText(candTitle);
+    const candBaseNorm = normalizeAlbumCompareText(stripAlbumEditionSuffix(candTitle));
+    if (!candFullNorm && !candBaseNorm) continue;
+
+    let score = 0;
+    if (candFullNorm === targetFullNorm) {
+      score = 100;
+    } else if (targetBaseNorm && candBaseNorm && candBaseNorm === targetBaseNorm) {
+      score = 80;
+    } else {
+      const shorter =
+        targetBaseNorm && candBaseNorm
+          ? Math.min(targetBaseNorm.length, candBaseNorm.length)
+          : Math.min(targetFullNorm.length, candFullNorm.length);
+      const tNorm = targetBaseNorm || targetFullNorm;
+      const cNorm = candBaseNorm || candFullNorm;
+      if (shorter >= 4 && (cNorm.includes(tNorm) || tNorm.includes(cNorm))) {
+        score = 50;
+      } else {
+        continue;
+      }
+    }
+
+    if (cleanTargetArtist) {
+      const candArtist = cleanArtistLabel(cand.channel || cand.artist || '');
+      const artistCheck = artistNamesMatch(candArtist, cleanTargetArtist);
+      if (!artistCheck.matched) continue;
+      score += artistCheck.bonus;
+    }
+
+    const channelStr = String(cand.channel || '');
+    if (!/\bsingle\b/i.test(targetAlbum || '')) {
+      if (/^album\s*[•·]/i.test(channelStr)) score += 12;
+      else if (/^single\s*[•·]/i.test(channelStr)) score -= 5;
+    }
+
+    for (const kw of editionKeywords) {
+      const targetHasKw = targetFullNorm.includes(kw);
+      const candHasKw = candFullNorm.includes(kw);
+      if (targetHasKw && candHasKw) score += 15;
+    }
+
+    if (score >= 50 && score > bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+
+  return best;
+}

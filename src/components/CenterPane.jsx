@@ -51,6 +51,7 @@ const TrackListRow = React.memo(function TrackListRow({
   inQueue,
   cleanChannel,
   albumTitle,
+  cachedAlbumBrowseId,
   cachedAlbumPlaylistId,
   hideAlbumLink = false,
   showQueueBtn,
@@ -179,10 +180,17 @@ const TrackListRow = React.memo(function TrackListRow({
                 title={`Browse "${albumTitle}" album`}
                 onClick={() =>
                   handlersRef.current.onOpenAlbum({
-                    id: cachedAlbumPlaylistId || track.albumPlaylistId || null,
+                    id:
+                      track.album_browse_id ||
+                      cachedAlbumBrowseId ||
+                      cachedAlbumPlaylistId ||
+                      track.albumPlaylistId ||
+                      null,
+                    album_browse_id: track.album_browse_id || cachedAlbumBrowseId || null,
                     title: albumTitle,
                     channel: cleanChannel,
                     first_video_id: track.id,
+                    isTrackAlbumLink: true,
                   })
                 }
               >
@@ -1029,6 +1037,7 @@ export default function CenterPane({
         inQueue={inQueue}
         cleanChannel={cleanChannel}
         albumTitle={albumTitle}
+        cachedAlbumBrowseId={cachedAlbumInfo?.albumBrowseId || null}
         cachedAlbumPlaylistId={cachedAlbumInfo?.albumPlaylistId || null}
         hideAlbumLink={hideAlbumLink}
         showQueueBtn={showQueueBtn}
