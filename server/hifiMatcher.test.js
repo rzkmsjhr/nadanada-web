@@ -8,6 +8,8 @@ import {
   detectEditions,
   doesArtistMatch,
   isExcludedDurationByCrossProviderOracle,
+  isValidTitleContainment,
+  isValidAlbumContainment,
   normalizeExactAlbumKey,
   resolveEffectiveCandidateTitle,
   scoreTrackCandidate,
@@ -946,4 +948,114 @@ test('Avicii Tough Love: stripped-feat album queries, cross-artist bucket isolat
     }),
     255
   );
+});
+
+test('systemic word-boundary/coverage title & album containment and duet artist scoring (Kau regression)', () => {
+  // Exact regression: "Kau" (3:23, Bilal Indrajaya & Maudy Ayunda) must NOT match
+  // "Ku Tak Tahu Apa Yang Kau Inginkan" (3:23, Bilal Indrajaya)
+  for (const album of ['Kau', null]) {
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle: 'Kau',
+        targetArtist: 'Bilal Indrajaya & Maudy Ayunda',
+        targetDurSecs: 203,
+        targetAlbum: album,
+        candId: 'kuwo_302650728',
+        candTitle: 'Ku Tak Tahu Apa Yang Kau Inginkan',
+        candArtist: 'Bilal Indrajaya',
+        candDurSecs: 203,
+        candAlbum: 'Ku Tak Tahu Apa Yang Kau Inginkan',
+      }),
+      0
+    );
+  }
+
+  // Short-title & mid-word false positives must all fail containment and score 0
+  for (const [targetTitle, candTitle] of [
+    ['You', 'Without You'],
+    ['One', 'Someone'],
+    ['Star', 'Start'],
+    ['Love', "I Don't Love You"],
+    ['Kau', 'Ku Tak Tahu Apa Yang Kau Inginkan'],
+  ]) {
+    assert.equal(isValidTitleContainment(targetTitle, candTitle), false, `${targetTitle} vs ${candTitle}`);
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle,
+        targetArtist: 'Artist A',
+        targetDurSecs: 200,
+        candId: 'test_1',
+        candTitle,
+        candArtist: 'Artist A',
+        candDurSecs: 200,
+      }),
+      0
+    );
+  }
+
+  // Short/unrelated album substrings must not trigger album containment bonus
+  assert.equal(isValidAlbumContainment('V', 'Greatest Hits Vol. 1'), false);
+  assert.equal(isValidAlbumContainment('Kau', 'Ku Tak Tahu Apa Yang Kau Inginkan'), false);
+
+  // Legitimate partial matches still succeed
+  assert.equal(isValidTitleContainment('The Reason', 'Reason'), true);
+  assert.equal(
+    scoreTrackCandidate({
+      targetTitle: 'The Reason',
+      targetArtist: 'Hoobastank',
+      targetDurSecs: 233,
+      candId: 'reason_1',
+      candTitle: 'Reason',
+      candArtist: 'Hoobastank',
+      candDurSecs: 233,
+    }) >= 140,
+    true
+  );
+
+  assert.equal(
+    scoreTrackCandidate({
+      targetTitle: 'Kau',
+      targetArtist: 'Bilal Indrajaya & Maudy Ayunda',
+      targetDurSecs: 203,
+      targetAlbum: 'Kau',
+      candId: 'kau_remaster',
+      candTitle: 'Kau (2024 Remaster)',
+      candArtist: 'Bilal Indrajaya & Maudy Ayunda',
+      candDurSecs: 203,
+      candAlbum: 'Kau',
+    }) >= 200,
+    true
+  );
+
+  // Unparenthesized Deluxe / Anniversary suffix still matches base album
+  assert.equal(
+    isValidAlbumContainment('Meteora', 'Meteora 20th Anniversary Edition', { cHasDeluxe: true }),
+    true
+  );
+
+  // Full duet outscores solo-credited entry by 25 points (missing co-billed lead artist penalty)
+  const duetScore = scoreTrackCandidate({
+    targetTitle: 'Kau',
+    targetArtist: 'Bilal Indrajaya & Maudy Ayunda',
+    targetDurSecs: 203,
+    targetAlbum: 'Kau',
+    candId: 'duet_1',
+    candTitle: 'Kau',
+    candArtist: 'Bilal Indrajaya&Maudy Ayunda',
+    candDurSecs: 203,
+    candAlbum: 'Kau',
+  });
+  const soloCreditScore = scoreTrackCandidate({
+    targetTitle: 'Kau',
+    targetArtist: 'Bilal Indrajaya & Maudy Ayunda',
+    targetDurSecs: 203,
+    targetAlbum: 'Kau',
+    candId: 'duet_solo',
+    candTitle: 'Kau',
+    candArtist: 'Bilal Indrajaya',
+    candDurSecs: 203,
+    candAlbum: 'Kau',
+  });
+  assert.equal(duetScore, 255);
+  assert.equal(soloCreditScore, 230);
 });

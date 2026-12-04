@@ -71,6 +71,9 @@ export const KNOWN_UPSTREAM_MISMATCHES = new Set([
   'kuwo_662121810',
 ]);
 
+const NON_LATIN_COMPACT_REGEX = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0E00-\u0E7F\u0600-\u06FF]/;
+const CO_BILLED_SPLIT_REGEX = /[,&/;|]|\s+x\s+/i;
+
 export function cleanString(str = '') {
   const lower = String(str || '').toLowerCase();
   const withoutTieIn = lower.replace(CN_MEDIA_TIE_IN_REGEX, '');
@@ -81,6 +84,103 @@ export function cleanString(str = '') {
   if (containsArabic(normalized)) normalized = normalizeArabic(normalized);
   else if (containsThai(normalized)) normalized = normalizeThai(normalized);
   return normalized.replace(NON_ALPHANUM_REGEX, '').trim();
+}
+
+function cleanWords(str = '') {
+  const lower = String(str || '').toLowerCase();
+  const withoutTieIn = lower.replace(CN_MEDIA_TIE_IN_REGEX, ' ');
+  const withoutFeat = withoutTieIn.replace(FEAT_REGEX, ' ');
+  const withoutBrackets = withoutFeat.replace(BRACKETS_REGEX, ' ');
+  const deaccented = stripLatinDiacritics(withoutBrackets);
+  let normalized = deaccented;
+  if (containsArabic(normalized)) normalized = normalizeArabic(normalized);
+  else if (containsThai(normalized)) normalized = normalizeThai(normalized);
+  return normalized
+    .replace(NON_ALPHANUM_REGEX, ' ')
+    .replace(MULTI_SPACE_REGEX, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+}
+
+function hasWholeWordSubsequence(shorterWords, longerWords) {
+  if (!shorterWords.length || shorterWords.length > longerWords.length) return false;
+  const maxStart = longerWords.length - shorterWords.length;
+  for (let start = 0; start <= maxStart; start++) {
+    let matched = true;
+    for (let j = 0; j < shorterWords.length; j++) {
+      if (longerWords[start + j] !== shorterWords[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+function isNonLatinCompactScript(str = '') {
+  return NON_LATIN_COMPACT_REGEX.test(String(str || ''));
+}
+
+export function isValidTitleContainment(rawA = '', rawB = '') {
+  const cleanA = cleanString(rawA);
+  const cleanB = cleanString(rawB);
+  if (!cleanA || !cleanB) return false;
+  if (cleanA === cleanB) return true;
+
+  const aIsShorter = cleanA.length <= cleanB.length;
+  const shorterClean = aIsShorter ? cleanA : cleanB;
+  const longerClean = aIsShorter ? cleanB : cleanA;
+  const shorterRaw = aIsShorter ? rawA : rawB;
+  const longerRaw = aIsShorter ? rawB : rawA;
+
+  if (!longerClean.includes(shorterClean)) return false;
+
+  const compact = isNonLatinCompactScript(shorterClean) || isNonLatinCompactScript(longerClean);
+  const minLen = isNonLatinCompactScript(shorterClean) ? 2 : 4;
+  if (shorterClean.length < minLen) return false;
+  if (shorterClean.length / longerClean.length < 0.65) return false;
+
+  if (!compact) {
+    const shorterWords = cleanWords(shorterRaw);
+    const longerWords = cleanWords(longerRaw);
+    if (!hasWholeWordSubsequence(shorterWords, longerWords)) return false;
+  }
+  return true;
+}
+
+export function isValidAlbumContainment(
+  targetAlbum = '',
+  candAlbum = '',
+  { tHasDeluxe = false, cHasDeluxe = false } = {}
+) {
+  const tClean = cleanString(targetAlbum);
+  const cClean = cleanString(candAlbum);
+  if (!tClean || !cClean) return false;
+  if (tClean === cClean) return true;
+
+  const tIsShorter = tClean.length <= cClean.length;
+  const shorterClean = tIsShorter ? tClean : cClean;
+  const longerClean = tIsShorter ? cClean : tClean;
+  const shorterRaw = tIsShorter ? targetAlbum : candAlbum;
+  const longerRaw = tIsShorter ? candAlbum : targetAlbum;
+
+  if (!longerClean.includes(shorterClean)) return false;
+
+  const compact = isNonLatinCompactScript(shorterClean) || isNonLatinCompactScript(longerClean);
+  const minLen = isNonLatinCompactScript(shorterClean) ? 2 : 4;
+  if (shorterClean.length < minLen) return false;
+
+  if (!compact) {
+    const shorterWords = cleanWords(shorterRaw);
+    const longerWords = cleanWords(longerRaw);
+    if (!hasWholeWordSubsequence(shorterWords, longerWords)) return false;
+  }
+
+  if (shorterClean.length / longerClean.length >= 0.55) return true;
+  if ((tHasDeluxe || cHasDeluxe) && longerClean.startsWith(shorterClean)) return true;
+  return false;
 }
 
 export function normalizeComparableTitle(rawTitle = '') {
@@ -333,6 +433,41 @@ export function scoreTrackCandidate({
     score = Math.max(0, score - unrequestedArtists * 45);
   }
 
+  // Penalize missing co-billed lead artist in explicit duets (e.g. "Artist A & Artist B" vs solo "Artist A")
+  const leadBeforeFeat = String(targetArtist || '').split(/\b(?:feat\.?|ft\.?|featuring|with)\b/i)[0] || '';
+  const coBilledTargets = leadBeforeFeat
+    .split(CO_BILLED_SPLIT_REGEX)
+    .map(normalizeArtistToken)
+    .filter(Boolean);
+  if (coBilledTargets.length >= 2) {
+    const candTitleLower = String(candTitle || '').toLowerCase();
+    const candCompact = cleanString(candArtist);
+    const targetCompact = cleanString(targetArtist);
+    const sameCombinedAct = Boolean(targetCompact && candCompact && targetCompact === candCompact);
+    if (!sameCombinedAct) {
+      let missingCoBilled = 0;
+      for (const co of coBilledTargets) {
+        const coClean = cleanString(co);
+        const coAliases = getArtistCrossScriptAliases(co);
+        const matchedInCand = candIndividualArtists.some(
+          (c) =>
+            c === co ||
+            (coClean && cleanString(c) === coClean) ||
+            coAliases.some((a) => cleanString(a) === cleanString(c))
+        );
+        const matchedInTitle =
+          candTitleLower.includes(co.toLowerCase()) ||
+          coAliases.some((a) => a && candTitleLower.includes(a.toLowerCase()));
+        if (!matchedInCand && !matchedInTitle) {
+          missingCoBilled += 1;
+        }
+      }
+      if (missingCoBilled > 0) {
+        score = Math.max(0, score - Math.min(50, missingCoBilled * 25));
+      }
+    }
+  }
+
   // 4. Title comparison
   const targetClean = cleanString(targetTitle);
   const candClean = cleanString(candTitle);
@@ -342,7 +477,7 @@ export function scoreTrackCandidate({
     if (targetClean === candClean) {
       score += 100;
       titleMatched = true;
-    } else if (candClean.includes(targetClean) || targetClean.includes(candClean)) {
+    } else if (isValidTitleContainment(targetTitle, candTitle)) {
       const residue = Math.abs(targetClean.length - candClean.length);
       if (residue <= 3) score += 85;
       else if (residue <= 8) score += 65;
@@ -388,21 +523,21 @@ export function scoreTrackCandidate({
     const meta = getMeta();
     if (meta.nativeTitle) {
       const natClean = cleanString(meta.nativeTitle);
-      if (natClean && candClean && (natClean === candClean || candClean.includes(natClean) || natClean.includes(candClean))) {
+      if (natClean && candClean && (natClean === candClean || isValidTitleContainment(meta.nativeTitle, candTitle))) {
         score += 85;
         titleMatched = true;
       }
     }
     if (!titleMatched && meta.extractedTitle) {
       const extClean = cleanString(meta.extractedTitle);
-      if (extClean && candClean && (extClean === candClean || candClean.includes(extClean) || extClean.includes(candClean))) {
+      if (extClean && candClean && (extClean === candClean || isValidTitleContainment(meta.extractedTitle, candTitle))) {
         score += 85;
         titleMatched = true;
       }
     }
     if (!titleMatched && meta.latinTitle) {
       const latClean = cleanString(meta.latinTitle);
-      if (latClean && candClean && (latClean === candClean || candClean.includes(latClean) || latClean.includes(candClean))) {
+      if (latClean && candClean && (latClean === candClean || isValidTitleContainment(meta.latinTitle, candTitle))) {
         score += 80;
         titleMatched = true;
       }
@@ -418,16 +553,27 @@ export function scoreTrackCandidate({
 
     for (const a of tAliases) {
       const aClean = cleanString(a);
-      if (aClean && candClean && (aClean === candClean || candClean.includes(aClean) || aClean.includes(candClean))) {
+      if (aClean && candClean && (aClean === candClean || isValidTitleContainment(a, candTitle))) {
         score += 85;
         titleMatched = true;
         break;
       }
     }
     if (!titleMatched) {
+      const targetDashParts = String(targetTitle || '').split(/\s+[-–—|]\s+/);
+      const strippedTargetTitle =
+        targetDashParts.length === 2 && doesArtistMatch(targetDashParts[0], candArtist, targetTitle)
+          ? targetDashParts[1]
+          : null;
       for (const a of cAliases) {
         const aClean = cleanString(a);
-        if (aClean && targetClean && (aClean === targetClean || targetClean.includes(aClean) || aClean.includes(targetClean))) {
+        if (
+          aClean &&
+          targetClean &&
+          (aClean === targetClean ||
+            isValidTitleContainment(a, targetTitle) ||
+            (strippedTargetTitle && isValidTitleContainment(a, strippedTargetTitle)))
+        ) {
           score += 85;
           titleMatched = true;
           break;
@@ -475,7 +621,7 @@ export function scoreTrackCandidate({
 
         if (tClean === cClean) {
           score += !cHasDeluxe ? 65 : tHasDeluxe ? 45 : 30;
-        } else if (tClean.includes(cClean) || cClean.includes(tClean)) {
+        } else if (isValidAlbumContainment(targetAlbum, candAlbum, { tHasDeluxe, cHasDeluxe })) {
           score += !cHasDeluxe ? 35 : tHasDeluxe ? 25 : 20;
         } else {
           score = Math.max(0, score - 25);

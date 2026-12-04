@@ -1180,6 +1180,9 @@ export async function resolveHifiTrack({
 
   const job = (async () => {
     const targetDur = parseDurationToSecs(duration);
+    const meta = parseMultilingualMetadata(cleanTitle, channelStr);
+    const channelClean = channelStr.replace(/\s*-\s*Topic$/i, '').replace(/\bTopic\b/gi, '').trim();
+    const targetArtist = channelClean || meta.extractedArtist || '';
 
     // 1. Check server-side positive & negative resolution caches
     let fallbackCached = null;
@@ -1196,6 +1199,26 @@ export async function resolveHifiTrack({
         }
         const cached = getResolvedCache(cacheKey);
         if (cached) {
+          if (cached.title && cached.artist) {
+            const cachedScore = scoreTrackCandidate({
+              targetTitle: cleanTitle,
+              targetArtist,
+              targetDurSecs: targetDur,
+              targetIsrc: isrc,
+              targetAlbum,
+              candId: cached.hifi_id,
+              candTitle: cached.title,
+              candArtist: cached.artist,
+              candDurSecs: cached.duration || 0,
+              candAlbum: cached.album || null,
+              parsedMeta: meta,
+            });
+            if (cachedScore < 140) {
+              resolvedTrackCache.delete(cacheKey);
+              schedulePersistResolvedTracks();
+              continue;
+            }
+          }
           const isCachedOnDisk = isValidCachedFlacFile(getCacheFilePath(cached.hifi_id));
           const r2Ready =
             !isCachedOnDisk &&
@@ -1232,9 +1255,6 @@ export async function resolveHifiTrack({
       }
     }
 
-    const meta = parseMultilingualMetadata(cleanTitle, channelStr);
-    const channelClean = channelStr.replace(/\s*-\s*Topic$/i, '').replace(/\bTopic\b/gi, '').trim();
-    const targetArtist = channelClean || meta.extractedArtist || '';
     const queries = buildSearchQueries(cleanTitle, channelClean, targetAlbum, meta);
 
     let anyProviderSucceeded = false;
