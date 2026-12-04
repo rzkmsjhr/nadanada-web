@@ -354,7 +354,8 @@ app.get('/hifi/:trackId', trackLongStream(handleHifiStream));
 const ytAudioStreamCache = new Map();
 const YT_AUDIO_CACHE_TTL_MS = 15 * 60 * 1000;
 
-async function getCachedYouTubeAudioStream(videoId, forceRefresh = false) {
+async function getCachedYouTubeAudioStream(videoId, forceRefresh = false, options = {}) {
+  const { excludeClients = [], preferProgressive = false } = options || {};
   const now = Date.now();
   if (!forceRefresh) {
     const cached = ytAudioStreamCache.get(videoId);
@@ -362,12 +363,14 @@ async function getCachedYouTubeAudioStream(videoId, forceRefresh = false) {
       return cached;
     }
   }
-  const extracted = await extractYouTubeAudioUrl(videoId);
+  const extracted = await extractYouTubeAudioUrl(videoId, { excludeClients, preferProgressive });
   const entry = {
     url: extracted.url,
     mimeType: extracted.mimeType || 'audio/mp4',
     userAgent: extracted.userAgent || CHROME_130_UA,
     contentLength: Number(extracted.contentLength) || 0,
+    clientName: extracted.clientName || null,
+    isProgressive: Boolean(extracted.isProgressive),
     ts: now,
   };
   ytAudioStreamCache.set(videoId, entry);
@@ -393,7 +396,19 @@ async function fetchBoundedYtAudioChunk(videoId, parsedRange, signal) {
   if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
     try { upstream.body?.cancel?.(); } catch {}
     ytAudioStreamCache.delete(videoId);
-    streamInfo = await getCachedYouTubeAudioStream(videoId, true);
+    const excludeClients =
+      streamInfo.isProgressive && streamInfo.clientName ? [streamInfo.clientName] : [];
+    try {
+      streamInfo = await getCachedYouTubeAudioStream(videoId, true, {
+        excludeClients,
+        preferProgressive: true,
+      });
+    } catch {
+      streamInfo = await getCachedYouTubeAudioStream(videoId, true, {
+        excludeClients: [],
+        preferProgressive: true,
+      });
+    }
     rangeSpec = computeYtAudioChunkRange(parsedRange, streamInfo.contentLength);
     if (rangeSpec.unsatisfiable) {
       return { unsatisfiable: true, total: rangeSpec.total };
@@ -670,7 +685,12 @@ app.get('/api/audio-stream', trackLongStream(async (req, res) => {
         signal: controller.signal,
         onFirstChunk: ({ rawMime, totalSize }) => {
           res.status(200);
-          res.setHeader('Content-Type', rawMime.includes('webm') ? 'audio/webm' : 'audio/mp4');
+          const contentType = rawMime.includes('webm')
+            ? 'audio/webm'
+            : rawMime.includes('video/mp4')
+              ? 'video/mp4'
+              : 'audio/mp4';
+          res.setHeader('Content-Type', contentType);
           res.setHeader('Accept-Ranges', 'bytes');
           res.setHeader('Cache-Control', 'no-store');
           if (totalSize > 0) res.setHeader('Content-Length', String(totalSize));
@@ -699,7 +719,12 @@ app.get('/api/audio-stream', trackLongStream(async (req, res) => {
 
     const rawMime = String(upstream.headers.get('content-type') || streamInfo.mimeType || 'audio/mp4');
     res.status(upstream.status === 206 ? 206 : 200);
-    res.setHeader('Content-Type', rawMime.includes('webm') ? 'audio/webm' : 'audio/mp4');
+    const contentType = rawMime.includes('webm')
+      ? 'audio/webm'
+      : rawMime.includes('video/mp4')
+        ? 'video/mp4'
+        : 'audio/mp4';
+    res.setHeader('Content-Type', contentType);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-store');
     const len = upstream.headers.get('content-length');
@@ -711,7 +736,7 @@ app.get('/api/audio-stream', trackLongStream(async (req, res) => {
   } catch (err) {
     if (clientClosed || err?.name === 'AbortError') return undefined;
     if (!res.headersSent) {
-      res.status(500).json({ error: err.message || 'Audio stream proxy failed' });
+      res.status(502).json({ error: err.message || 'Audio stream proxy failed' });
     } else if (!res.writableEnded) {
       res.end();
     }

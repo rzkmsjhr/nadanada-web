@@ -9,6 +9,7 @@ import {
   cleanVideoChannelForHifi,
   parseVideoMetadataForHifi,
 } from './ytStreamUtils.js';
+import { selectPlayableAudioFormat } from './youtube.js';
 
 test('parseByteRangeHeader parses open and closed byte ranges', () => {
   assert.deepEqual(parseByteRangeHeader('bytes=0-'), { start: 0, end: null });
@@ -52,4 +53,32 @@ test('cleanVideoTitleForHifi and parseVideoMetadataForHifi normalize official mu
     parseVideoMetadataForHifi('The Cranberries - Linger (4K Official Music Video)', 'TheCranberriesVEVO'),
     { title: 'Linger', channel: 'The Cranberries' }
   );
+});
+
+test('selectPlayableAudioFormat selects adaptive mp4a by default and progressive itag 18 when preferred', () => {
+  const streamingData = {
+    formats: [
+      { itag: 22, mimeType: 'video/mp4; codecs="avc1.64001F, mp4a.40.2"', bitrate: 900000, url: 'https://cdn/22' },
+      { itag: 18, mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', bitrate: 350000, url: 'https://cdn/18' },
+    ],
+    adaptiveFormats: [
+      { itag: 251, mimeType: 'audio/webm; codecs="opus"', bitrate: 160000, url: 'https://cdn/251' },
+      { itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, url: 'https://cdn/140' },
+    ],
+  };
+
+  const def = selectPlayableAudioFormat(streamingData, { preferProgressive: false });
+  assert.equal(def.adaptive?.itag, 140);
+  assert.equal(def.progressive?.itag, 18);
+  assert.equal(def.chosen?.itag, 140);
+
+  const prog = selectPlayableAudioFormat(streamingData, { preferProgressive: true });
+  assert.equal(prog.chosen?.itag, 18);
+
+  const adaptiveOnly = selectPlayableAudioFormat({ adaptiveFormats: streamingData.adaptiveFormats }, { preferProgressive: true });
+  assert.equal(adaptiveOnly.chosen?.itag, 140);
+  assert.equal(adaptiveOnly.progressive, null);
+
+  const empty = selectPlayableAudioFormat({});
+  assert.equal(empty.chosen, null);
 });

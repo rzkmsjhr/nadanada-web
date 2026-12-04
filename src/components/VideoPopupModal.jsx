@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef } from 'react';
 import YouTube from 'react-youtube';
 import { Minimize2, X } from 'lucide-react';
 import { evaluateYouTubeWatchdog } from '../utils/playbackWatchdog';
+import { isDocumentHidden } from '../utils/videoPlayback';
 
 const VALID_YT_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 
@@ -133,13 +134,18 @@ export default function VideoPopupModal({
           playerState: state,
           time: cur,
           duration: dur,
-          isHidden: false,
+          isHidden: isDocumentHidden(),
+          bgAudioFailed: Boolean(trackRef.current?._bgAudioFailed),
           nowMs: Date.now(),
           tracker: ytWatchdogRef.current,
         });
         ytWatchdogRef.current = wd.nextTracker;
         if (wd.action === 'ended') {
           triggerEndedOnceRef.current?.();
+        } else if (wd.action === 'fallback' && !trackRef.current?._bgAudioFailed) {
+          onBackgroundSuspendRef.current?.(trackRef.current, Math.max(0, Math.floor(cur || 0)));
+        } else if (wd.action === 'skip') {
+          onErrorRef.current?.(trackRef.current, -1, Math.max(0, Math.floor(cur || 0)));
         }
       } catch {}
     }, 250);
@@ -419,17 +425,16 @@ export default function VideoPopupModal({
                   return;
                 }
                 if (
-                  typeof document !== 'undefined' &&
-                  document.visibilityState === 'hidden' &&
-                  desiredPlayingRef?.current &&
-                  onBackgroundSuspendRef.current &&
-                  !liveTrack._bgAudioFailed
+                  isDocumentHidden() &&
+                  desiredPlayingRef?.current
                 ) {
-                  let resumeSecs = 0;
-                  try {
-                    resumeSecs = Math.max(0, Math.floor(e.target.getCurrentTime?.() || 0));
-                  } catch {}
-                  onBackgroundSuspendRef.current(liveTrack, resumeSecs);
+                  if (!liveTrack._bgAudioFailed && onBackgroundSuspendRef.current) {
+                    let resumeSecs = 0;
+                    try {
+                      resumeSecs = Math.max(0, Math.floor(e.target.getCurrentTime?.() || 0));
+                    } catch {}
+                    onBackgroundSuspendRef.current(liveTrack, resumeSecs);
+                  }
                   return;
                 }
                 if (desiredPlayingRef) desiredPlayingRef.current = false;

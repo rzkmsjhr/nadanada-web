@@ -6,6 +6,7 @@ import SpinningVinyl from './SpinningVinyl';
 import { isTrackInQueue } from '../utils/queueUtils';
 import { formatTrackDuration } from '../services/hifiResolver';
 import { resolveDisplayAlbumTitle } from '../utils/albumMetadata';
+import OverflowMarquee from './OverflowMarquee';
 
 export default function MetadataPane({
   isMobileActive,
@@ -314,8 +315,14 @@ export default function MetadataPane({
                     >
                       <span className="trending-rank">{idx + 1}</span>
                       <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="item-label-trunc">{s.title}</div>
-                        <div className="track-sub">
+                        <OverflowMarquee as="div" className="item-label-trunc" measureKey={s.title || ''}>
+                          {s.title}
+                        </OverflowMarquee>
+                        <OverflowMarquee
+                          as="div"
+                          className="track-sub"
+                          measureKey={s.album || formatTrackDuration(s.duration) || ''}
+                        >
                           {s.album ? (
                             <button
                               type="button"
@@ -338,7 +345,7 @@ export default function MetadataPane({
                           ) : (
                             formatTrackDuration(s.duration)
                           )}
-                        </div>
+                        </OverflowMarquee>
                       </div>
                       <button
                         type="button"
@@ -457,24 +464,22 @@ export default function MetadataPane({
 
           <div style={{ padding: 10, display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 }}>
             <div style={{ minWidth: 0, flex: 1 }}>
-              <div
+              <OverflowMarquee
+                as="div"
+                measureKey={currentSong?.title || ''}
                 style={{
                   fontWeight: 700,
                   fontSize: '0.88rem',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
                 }}
               >
                 {currentSong ? currentSong.title : 'Nothing playing'}
-              </div>
-              <div
+              </OverflowMarquee>
+              <OverflowMarquee
+                as="div"
+                measureKey={currentSong ? `${artistLabel}|${albumLabel}` : ''}
                 style={{
                   fontSize: '0.74rem',
                   color: 'var(--text-muted)',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
                 }}
               >
                 {currentSong ? (
@@ -523,7 +528,7 @@ export default function MetadataPane({
                 ) : (
                   'Pick a track from Trending or Search'
                 )}
-              </div>
+              </OverflowMarquee>
             </div>
             <button
               type="button"

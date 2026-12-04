@@ -91,6 +91,7 @@ export function useWebPlayer({
   const isCrossfadingRef = useRef(false);
   const isPreloadingRef = useRef(false);
   const preloadingKeyRef = useRef(null);
+  const failedPreloadKeyRef = useRef(null);
   const hasPreloadedRef = useRef(false);
   const deckReadyRef = useRef([false, false]);
   const pendingCrossfadeRef = useRef(false);
@@ -612,17 +613,24 @@ export function useWebPlayer({
     async (song) => {
       if (!song || isPreloadingRef.current || hasPreloadedRef.current) return;
       const preloadKey = song.uid || song.id;
+      if (failedPreloadKeyRef.current === String(preloadKey)) return;
       isPreloadingRef.current = true;
       preloadingKeyRef.current = String(preloadKey);
       const inDeck = 1 - activeDeckRef.current;
       deckReadyRef.current[inDeck] = false;
 
       let prepared = { ...song };
-      if (isHifiEnabled && isHifiEligibleTrack(prepared) && !prepared.stream_url && !prepared._userForcedYoutube) {
+      if (
+        isHifiEnabled &&
+        isHifiEligibleTrack(prepared) &&
+        !prepared.stream_url &&
+        !prepared._userForcedYoutube &&
+        !isUserYoutubeForced(prepared.id)
+      ) {
         const cached = getCachedHifi(prepared);
         if (cached) {
           prepared = { ...prepared, ...cached };
-        } else {
+        } else if (!isKnownUnmatchedHifi(prepared)) {
           const resolved = await resolveHifiForTrack(prepared, {
             mode: 'play',
             albumCacheMap: albumCacheRef.current,
@@ -779,6 +787,7 @@ export function useWebPlayer({
     if (prevSongKeyRef.current === key) return;
     prevSongKeyRef.current = key;
     endedDeckKeyRef.current = null;
+    failedPreloadKeyRef.current = null;
 
     clearRecoveryTimers();
     cancelCrossfade();
@@ -1049,6 +1058,9 @@ export function useWebPlayer({
   // Invalidate any preloaded or crossfading incoming deck if nextSong changes via queue reorder or video insertion
   useEffect(() => {
     const nextKey = nextSong ? String(nextSong.uid || nextSong.id) : null;
+    if (failedPreloadKeyRef.current && failedPreloadKeyRef.current !== nextKey) {
+      failedPreloadKeyRef.current = null;
+    }
     const inDeck = 1 - activeDeckRef.current;
     const inSong = deckSongsRef.current[inDeck];
     const inKey = inSong ? String(inSong.uid || inSong.id) : null;
@@ -1239,6 +1251,7 @@ export function useWebPlayer({
             time,
             duration: dur,
             isHidden: isDocumentHidden(),
+            bgAudioFailed: Boolean(s._bgAudioFailed),
             nowMs,
             tracker: ytWatchdogRef.current,
           });
@@ -1250,6 +1263,15 @@ export function useWebPlayer({
           if (ywd.action === 'fallback') {
             const resumeAt = Math.max(time, currentTimeRef.current || 0);
             handleYouTubeBackgroundFallbackRef.current?.(d, resumeAt);
+            return;
+          }
+          if (ywd.action === 'skip') {
+            setRecoveringState(false);
+            if (hasNextRef.current) {
+              onNextRef.current?.({ fromError: true, failedSong: s });
+            } else {
+              setPlayingState(false);
+            }
             return;
           }
         }
@@ -1576,6 +1598,7 @@ export function useWebPlayer({
 
       // Inactive / preload deck failure: abort preload/crossfade cleanly without poisoning or skipping the active song
       if (deckIdx !== activeDeckRef.current) {
+        failedPreloadKeyRef.current = String(s.uid || s.id);
         cancelCrossfade();
         return;
       }
@@ -1614,7 +1637,7 @@ export function useWebPlayer({
           } catch {}
         }
         if (s._isHiddenYtFallback && !s._ytFailed) {
-          setRecoveringState(pos > 0);
+          setRecoveringState(!isDocumentHidden() && pos > 0);
           updateDeckSong(deckIdx, {
             ...s,
             stream_url: null,

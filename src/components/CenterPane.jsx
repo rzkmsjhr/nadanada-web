@@ -20,6 +20,7 @@ import { isDocumentHidden } from '../utils/videoPlayback';
 import { doesYouTubePlayerMatchTrack } from '../utils/playbackWatchdog';
 import { formatTrackDuration } from '../services/hifiResolver';
 import { resolveDisplayAlbumTitle } from '../utils/albumMetadata';
+import OverflowMarquee from './OverflowMarquee';
 
 const TRACK_ROW_HEIGHT = 58;
 const VIRTUAL_THRESHOLD = 40;
@@ -138,10 +139,16 @@ const TrackListRow = React.memo(function TrackListRow({
 
       <div className="track-info">
         <button type="button" className="track-title-btn">
-          {track.title}
+          <OverflowMarquee measureKey={track.title || ''}>
+            {track.title}
+          </OverflowMarquee>
         </button>
 
-        <div className="track-sub">
+        <OverflowMarquee
+          as="div"
+          className="track-sub"
+          measureKey={`${isAlbumItem ? 'ALBUM' : isVideoItem ? 'VIDEO' : track.source || (track.stream_url ? 'FLAC' : 'SONG')}|${cleanChannel}|${albumTitle || ''}|${track.track_count || ''}|${track.duration || ''}`}
+        >
           <span className="type-tag">
             {isAlbumItem
               ? 'ALBUM'
@@ -200,7 +207,7 @@ const TrackListRow = React.memo(function TrackListRow({
           )}
           {track.track_count ? ` · ${track.track_count} tracks` : ''}
           {formatTrackDuration(track.duration) ? ` · ${formatTrackDuration(track.duration)}` : ''}
-        </div>
+        </OverflowMarquee>
       </div>
 
       <div className="track-actions">
@@ -421,6 +428,9 @@ function DeckMediaLayer({
     };
 
     const handleCanPlayStart = () => {
+      if (!cancelled && isActiveDeck && audio.readyState >= 3) {
+        player.clearRecovering?.(deckIdx);
+      }
       if (!cancelled && audio.paused && (player.isPlayingRef?.current || player.isCrossfading)) {
         startPlayback();
       }
@@ -437,7 +447,7 @@ function DeckMediaLayer({
       }
     } else if (isActiveDeck) {
       startPlayback();
-      if (audio.paused && audio.readyState < 3) {
+      if (audio.readyState < 3) {
         audio.addEventListener('canplay', handleCanPlayStart, { once: true });
       }
     } else {
@@ -673,14 +683,15 @@ function DeckMediaLayer({
                 }
                 if (
                   isDocumentHidden() &&
-                  (player.isPlayingRef?.current || isCrossfadingRef.current) &&
-                  !deckSongRef.current?._bgAudioFailed
+                  (player.isPlayingRef?.current || isCrossfadingRef.current)
                 ) {
-                  let resumeSecs = 0;
-                  try {
-                    resumeSecs = Math.max(0, Math.floor(e.target.getCurrentTime?.() || 0));
-                  } catch {}
-                  player.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
+                  if (!deckSongRef.current?._bgAudioFailed) {
+                    let resumeSecs = 0;
+                    try {
+                      resumeSecs = Math.max(0, Math.floor(e.target.getCurrentTime?.() || 0));
+                    } catch {}
+                    player.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
+                  }
                   return;
                 }
                 if (

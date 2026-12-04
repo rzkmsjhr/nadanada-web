@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { YTM_UA, YT_HTML_UA, YTM_CONTEXT, fetchWithTimeout, decodeHtmlEntities } from './http.js';
+import { YTM_UA, YT_HTML_UA, CHROME_130_UA, YTM_CONTEXT, getRelayUrls, fetchWithTimeout, decodeHtmlEntities } from './http.js';
 import { detachString, createConcurrencyLimiter } from './runtimeLimits.js';
 
 const htmlScrapeLimiter = createConcurrencyLimiter(
@@ -1574,21 +1574,88 @@ export async function getArtistTopSongs(playlistId) {
   }));
 }
 
-export async function extractYouTubeAudioUrl(videoId) {
+let cachedYtVisitorData = null;
+let cachedYtVisitorTs = 0;
+const YT_VISITOR_TTL_MS = 30 * 60 * 1000;
+
+/**
+ * Select the best adaptive audio format and progressive mp4a fallback from streamingData.
+ */
+export function selectPlayableAudioFormat(streamingData, { preferProgressive = false } = {}) {
+  const adaptiveList = Array.isArray(streamingData?.adaptiveFormats) ? streamingData.adaptiveFormats : [];
+  const progressiveList = Array.isArray(streamingData?.formats) ? streamingData.formats : [];
+
+  const audioFormats = adaptiveList
+    .filter((f) => f?.url && String(f.mimeType || '').startsWith('audio/'))
+    .sort((a, b) => {
+      const aM4a = String(a.mimeType).includes('audio/mp4') ? 1 : 0;
+      const bM4a = String(b.mimeType).includes('audio/mp4') ? 1 : 0;
+      if (aM4a !== bM4a) return bM4a - aM4a;
+      return (b.bitrate || 0) - (a.bitrate || 0);
+    });
+
+  const progressiveFormats = progressiveList
+    .filter((f) => f?.url && String(f.mimeType || '').includes('mp4a'))
+    .sort((a, b) => {
+      const aItag18 = Number(a.itag) === 18 ? 1 : 0;
+      const bItag18 = Number(b.itag) === 18 ? 1 : 0;
+      if (aItag18 !== bItag18) return bItag18 - aItag18;
+      return (a.bitrate || 0) - (b.bitrate || 0);
+    });
+
+  const adaptive = audioFormats[0] || null;
+  const progressive = progressiveFormats[0] || null;
+  const chosen = preferProgressive ? progressive || adaptive : adaptive || progressive;
+  return { adaptive, progressive, chosen };
+}
+
+async function getYouTubeVisitorData() {
+  if (cachedYtVisitorData && Date.now() - cachedYtVisitorTs < YT_VISITOR_TTL_MS) {
+    return cachedYtVisitorData;
+  }
+  try {
+    const res = await fetchWithTimeout(
+      'https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': YTM_UA,
+        },
+        body: JSON.stringify({
+          context: {
+            client: { clientName: 'WEB', clientVersion: '2.20250312.04.00', hl: 'en', gl: 'US' },
+          },
+        }),
+      },
+      4500
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const vd = data?.responseContext?.visitorData;
+      if (vd) {
+        cachedYtVisitorData = String(vd);
+        cachedYtVisitorTs = Date.now();
+        return cachedYtVisitorData;
+      }
+    }
+  } catch {}
+  return cachedYtVisitorData || null;
+}
+
+export async function extractYouTubeAudioUrl(
+  videoId,
+  { excludeClients = [], preferProgressive = true } = {}
+) {
   if (!videoId) throw new Error('Missing videoId');
 
-  // 1. Try InnerTube IOS / ANDROID / ANDROID_VR direct adaptive audio URL
+  const excluded = new Set(Array.isArray(excludeClients) ? excludeClients : []);
+  const visitorData = await getYouTubeVisitorData();
+
+  // 1. Try InnerTube ANDROID (exposes progressive itag 18 that never 403s past 1 MiB) then IOS / ANDROID_VR
   const clients = [
     {
-      clientName: 'IOS',
-      clientVersion: '20.10.4',
-      deviceMake: 'Apple',
-      deviceModel: 'iPhone16,2',
-      osName: 'iPhone',
-      osVersion: '18.3.2.22D82',
-      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    },
-    {
+      clientId: '3',
       clientName: 'ANDROID',
       clientVersion: '20.10.38',
       deviceMake: 'Google',
@@ -1598,6 +1665,17 @@ export async function extractYouTubeAudioUrl(videoId) {
       ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
     },
     {
+      clientId: '5',
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    },
+    {
+      clientId: '28',
       clientName: 'ANDROID_VR',
       clientVersion: '1.60.19',
       deviceMake: 'Oculus',
@@ -1608,54 +1686,88 @@ export async function extractYouTubeAudioUrl(videoId) {
     },
   ];
 
-  for (const c of clients) {
-    try {
-      const res = await fetchWithTimeout(
-        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': c.ua,
-          },
-          body: JSON.stringify({
-            videoId,
-            context: {
-              client: {
-                clientName: c.clientName,
-                clientVersion: c.clientVersion,
-                deviceMake: c.deviceMake,
-                deviceModel: c.deviceModel,
-                osName: c.osName,
-                osVersion: c.osVersion,
-                hl: 'en',
-                gl: 'US',
-              },
+  const attemptModes = getRelayUrls().length > 0 ? [false, true] : [false];
+  let fallbackAdaptive = null;
+
+  for (const bypassRelay of attemptModes) {
+    for (const c of clients) {
+      if (excluded.has(c.clientName)) continue;
+      try {
+        const res = await fetchWithTimeout(
+          'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+          {
+            method: 'POST',
+            bypassRelay,
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': c.ua,
+              'X-YouTube-Client-Name': c.clientId,
+              'X-YouTube-Client-Version': c.clientVersion,
+              ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
             },
-          }),
-        },
-        10000
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const adaptive = data?.streamingData?.adaptiveFormats || [];
-      const audioFormats = adaptive
-        .filter((f) => f.url && String(f.mimeType || '').startsWith('audio/'))
-        .sort((a, b) => {
-          const aM4a = String(a.mimeType).includes('audio/mp4') ? 1 : 0;
-          const bM4a = String(b.mimeType).includes('audio/mp4') ? 1 : 0;
-          if (aM4a !== bM4a) return bM4a - aM4a;
-          return (b.bitrate || 0) - (a.bitrate || 0);
+            body: JSON.stringify({
+              videoId,
+              context: {
+                client: {
+                  clientName: c.clientName,
+                  clientVersion: c.clientVersion,
+                  deviceMake: c.deviceMake,
+                  deviceModel: c.deviceModel,
+                  osName: c.osName,
+                  osVersion: c.osVersion,
+                  hl: 'en',
+                  gl: 'US',
+                  ...(visitorData ? { visitorData } : {}),
+                },
+              },
+            }),
+          },
+          10000
+        );
+        if (!res.ok) continue;
+        const data = await res.json();
+        const { adaptive, progressive } = selectPlayableAudioFormat(data?.streamingData, {
+          preferProgressive,
         });
-      if (audioFormats[0]?.url) {
-        return {
-          url: audioFormats[0].url,
-          mimeType: audioFormats[0].mimeType || 'audio/mp4',
-          userAgent: c.ua,
-          contentLength: Number(audioFormats[0].contentLength) || 0,
-        };
-      }
-    } catch {}
+
+        if (preferProgressive && progressive?.url) {
+          return {
+            url: progressive.url,
+            mimeType: progressive.mimeType || 'video/mp4',
+            userAgent: c.ua,
+            contentLength: Number(progressive.contentLength) || 0,
+            clientName: c.clientName,
+            isProgressive: true,
+          };
+        }
+
+        if (adaptive?.url) {
+          const entry = {
+            url: adaptive.url,
+            mimeType: adaptive.mimeType || 'audio/mp4',
+            userAgent: c.ua,
+            contentLength: Number(adaptive.contentLength) || 0,
+            clientName: c.clientName,
+            isProgressive: false,
+          };
+          if (!preferProgressive) return entry;
+          if (!fallbackAdaptive) fallbackAdaptive = entry;
+        } else if (progressive?.url) {
+          return {
+            url: progressive.url,
+            mimeType: progressive.mimeType || 'video/mp4',
+            userAgent: c.ua,
+            contentLength: Number(progressive.contentLength) || 0,
+            clientName: c.clientName,
+            isProgressive: true,
+          };
+        }
+      } catch {}
+    }
+  }
+
+  if (fallbackAdaptive) {
+    return fallbackAdaptive;
   }
 
   // 2. Fallback to yt-dlp if installed on the host
@@ -1667,7 +1779,7 @@ export async function extractYouTubeAudioUrl(videoId) {
     );
     const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
     if (lines[0]) {
-      return { url: lines[0], mimeType: 'audio/mp4', userAgent: CHROME_130_UA };
+      return { url: lines[0], mimeType: 'audio/mp4', userAgent: CHROME_130_UA, clientName: 'yt-dlp', isProgressive: false };
     }
   } catch {}
 

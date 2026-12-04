@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
+import OverflowMarquee from './OverflowMarquee';
 import {
   Shuffle,
   SkipBack,
@@ -96,23 +97,27 @@ export default function MiniPlayerDock({
         </div>
 
         <div className="dock-meta">
-          <div className="dock-title">{currentSong?.title || 'Select a track'}</div>
+          <OverflowMarquee as="div" className="dock-title" measureKey={currentSong?.title || ''}>
+            {currentSong?.title || 'Select a track'}
+          </OverflowMarquee>
           <div className="dock-artist">
             {cleanArtist ? (
-              <button
-                type="button"
-                className="inline-link"
-                onClick={() =>
-                  onOpenArtist(cleanArtist, {
-                    browseId: currentSong?.artist_browse_id || null,
-                    videoId: currentSong?.id || null,
-                    trackTitle: currentSong?.title || null,
-                    album: currentSong?.album || null,
-                  })
-                }
-              >
-                {cleanArtist}
-              </button>
+              <OverflowMarquee as="div" className="dock-artist-marquee" measureKey={cleanArtist}>
+                <button
+                  type="button"
+                  className="inline-link"
+                  onClick={() =>
+                    onOpenArtist(cleanArtist, {
+                      browseId: currentSong?.artist_browse_id || null,
+                      videoId: currentSong?.id || null,
+                      trackTitle: currentSong?.title || null,
+                      album: currentSong?.album || null,
+                    })
+                  }
+                >
+                  {cleanArtist}
+                </button>
+              </OverflowMarquee>
             ) : (
               'Ready'
             )}

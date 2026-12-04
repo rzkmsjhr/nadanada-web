@@ -1513,6 +1513,9 @@ html[data-theme="dark"] .btn.toolbar-back-btn:hover:not(:disabled) {
 }
 
 .track-title-btn {
+  display: block;
+  width: 100%;
+  min-width: 0;
   background: transparent;
   border: none;
   padding: 0;
@@ -1536,6 +1539,63 @@ html[data-theme="dark"] .btn.toolbar-back-btn:hover:not(:disabled) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.overflow-marquee {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  overflow: clip;
+  white-space: nowrap;
+}
+
+.overflow-marquee:not(.is-overflowing) {
+  text-overflow: ellipsis;
+}
+
+.overflow-marquee-inner {
+  display: inline-block;
+  white-space: nowrap;
+  vertical-align: top;
+}
+
+.overflow-marquee.is-overflowing .overflow-marquee-inner {
+  padding-right: 4px;
+  will-change: transform;
+  animation: overflowMarqueePingPong var(--marquee-duration, 10s) linear infinite;
+}
+
+.overflow-marquee.is-overflowing:hover .overflow-marquee-inner,
+.overflow-marquee.is-overflowing:active .overflow-marquee-inner,
+.overflow-marquee.is-overflowing:focus-within .overflow-marquee-inner {
+  animation-play-state: paused;
+}
+
+@keyframes overflowMarqueePingPong {
+  0%, 16% {
+    transform: translateX(0);
+  }
+  46%, 66% {
+    transform: translateX(var(--marquee-shift, 0px));
+  }
+  94%, 100% {
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .overflow-marquee.is-overflowing {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .overflow-marquee.is-overflowing::-webkit-scrollbar {
+    display: none;
+  }
+  .overflow-marquee.is-overflowing .overflow-marquee-inner {
+    animation: none;
+    will-change: auto;
+  }
 }
 
 .inline-link {
@@ -1930,6 +1990,12 @@ html[data-theme="dark"] .track-action-menu {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.dock-artist-marquee {
+  flex: 1;
+  width: auto;
+  min-width: 0;
 }
 
 .playback-status-badge {
@@ -2710,6 +2776,12 @@ html[data-theme="dark"] .volume-popover {
     height: 58px;
     padding: 7px 8px;
     gap: 8px;
+  }
+
+  .track-sub .inline-link,
+  .dock-artist .inline-link {
+    padding: 4px 2px;
+    margin: -4px -2px;
   }
 
   .track-actions-inline {

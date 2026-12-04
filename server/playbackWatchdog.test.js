@@ -186,6 +186,43 @@ test('evaluateYouTubeWatchdog detects ended state, near-end freeze, wall-clock o
     tracker: hiddenStall.nextTracker,
   });
   assert.equal(hiddenStall.action, 'fallback');
+
+  // If background audio fallback already failed, a hidden stalled YT player skips rather than freezing
+  const visibleBgFailed = evaluateYouTubeWatchdog({
+    key: 'yt4:0',
+    playerState: 2,
+    time: 0,
+    duration: 200,
+    isHidden: false,
+    bgAudioFailed: true,
+    nowMs: 40000 + YT_HIDDEN_STALL_TIMEOUT_MS,
+    tracker: {
+      key: 'yt4:0',
+      lastTime: 0,
+      lastAdvanceMs: 40000,
+      stateSinceMs: 40000,
+      lastState: 2,
+    },
+  });
+  assert.equal(visibleBgFailed.action, 'none');
+
+  const hiddenBgFailed = evaluateYouTubeWatchdog({
+    key: 'yt4:0',
+    playerState: 2,
+    time: 0,
+    duration: 200,
+    isHidden: true,
+    bgAudioFailed: true,
+    nowMs: 40000 + YT_HIDDEN_STALL_TIMEOUT_MS,
+    tracker: {
+      key: 'yt4:0',
+      lastTime: 0,
+      lastAdvanceMs: 40000,
+      stateSinceMs: 40000,
+      lastState: 2,
+    },
+  });
+  assert.equal(hiddenBgFailed.action, 'skip');
 });
 
 test('evaluateRecoveryTimeout bounds stuck audio recovery attempts cleanly', () => {

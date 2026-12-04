@@ -30,6 +30,7 @@ import {
   extractVideoId,
   createBackgroundVideoTrack,
   isTabHidden,
+  isDocumentHidden,
 } from './utils/videoPlayback';
 import {
   extractEndlessSeedTracks,
@@ -435,8 +436,8 @@ export default function App() {
       }).catch(() => {});
     }
 
-    // Layer 1: When active, or when persistent YouTube iframe is already mounted & warmed, prefer VideoPopupModal first
-    if (!isHidden || Boolean(videoYtRef.current)) {
+    // Layer 1: When document is visible, prefer VideoPopupModal first
+    if (!isDocumentHidden() && (!isHidden || Boolean(videoYtRef.current))) {
       setBgVideoTrack(null);
       openVideoPopupRef.current?.(target, { startAt: 0, autoPlay: true, minimized: false });
       return;
@@ -475,7 +476,8 @@ export default function App() {
         meta?.fromError &&
         meta?.failedSong?._isBackgroundVideoAudio &&
         isVideoTrack(meta.failedSong) &&
-        !meta.failedSong._bgAudioFailed
+        !meta.failedSong._bgAudioFailed &&
+        !isDocumentHidden()
       ) {
         const resumeAt = Math.max(0, Math.floor(bgSyncRef.current?.currentTime || 0));
         openVideoPopupRef.current?.(meta.failedSong, {

@@ -174,6 +174,7 @@ export function evaluateYouTubeWatchdog({
   time,
   duration,
   isHidden,
+  bgAudioFailed = false,
   nowMs,
   tracker,
 }) {
@@ -234,7 +235,7 @@ export function evaluateYouTubeWatchdog({
     playerState !== 3 &&
     nowMs - nextStateSinceMs >= YT_HIDDEN_STALL_TIMEOUT_MS
   ) {
-    return { action: 'fallback', nextTracker };
+    return { action: bgAudioFailed ? 'skip' : 'fallback', nextTracker };
   }
 
   return { action: 'none', nextTracker };
