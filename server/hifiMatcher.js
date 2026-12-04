@@ -22,11 +22,12 @@ const YOUTUBE_NOISE_REGEX =
 
 // Universal Edition Classifiers (ported 1:1 from Tauri matcher.rs)
 const REMIX_REGEX =
-  /\b(remix(?:es)?|club\s*mix|extended\s*mix|vip\s*mix|dub\s*mix|dance\s*mix|dance\s*remix|electro\s*mix|rework|bootleg|mashup|sped\s*up|speed\s*up|slow\s*version|slowed(?:\s*(?:&|and|\+)?\s*reverb)?|nightcore)\b|(?:[\(\[\{]\s*[^)\]\}]+?\s+edit\s*[\)\]\}]|\s+-\s+[^-]+?\s+edit\b|\b(?:radio|single|clean|dirty|explicit|dj|club|extended|short|long|album|video)\s+edit\b)/i;
+  /\b(remix(?:es)?|club\s*mix|extended\s*mix|vip\s*mix|dub\s*mix|dance\s*mix|dance\s*remix|electro\s*mix|rework|bootleg|mashup|sped\s*up|speed\s*up|slow\s*version|slow(?:ed)?\s*(?:&|and|\+)\s*reverb|slowed(?:\s*down)?|nightcore)\b|(?:[\(\[\{]\s*[^)\]\}]+?\s+edit\s*[\)\]\}]|\s+-\s+[^-]+?\s+edit\b|\b(?:radio|single|clean|dirty|explicit|dj|club|extended|short|long|album|video)\s+edit\b)/i;
 const LIVE_REGEX =
-  /\b(live\s*at|live\s*version|in\s*concert|live\s*in|live\s*from|tour\s*version|festival\s*live|hits\s+alive|alive\s*vol\w*|alive\s*\d{4}|live\s*sessions?|(?:london|red\s*rocks|vegas|mtv\s*unplugged|bbc|spotify|itunes|aol)\s+sessions?)\b|[\(\[\{]\s*(?:live|live\s+[^)\]\}]+)\s*[\)\]\}]|\s+-\s+live\b|(现场|演唱会|秀场音乐|秀场|现场版)/i;
+  /\b(live\s*at|live\s*version|in\s*concert|concert|live\s*in|live\s*from|tour\s*version|festival\s*live|hits\s+alive|alive\s*vol\w*|alive\s*\d{4}|live\s*sessions?|(?:london|red\s*rocks|vegas|mtv\s*unplugged|bbc|spotify|itunes|aol|home|studio|acoustic|tiny\s*desk|colors|mahogany|paste|kexp|npr|triple\s*j|siriusxm|radio|stripped|bedroom|backyard|rooftop)\s+sessions?)\b|[\(\[\{]\s*(?:live|live\s+[^)\]\}]+|encore|[^)\]}]*\bsessions?\b[^)\]}]*|[^)\]}]*\b(?:day|night)\s*\d+\b[^)\]}]*)\s*[\)\]\}]|\s+-\s+live\b|(现场|演唱会|秀场音乐|秀场|现场版)/i;
 const ACOUSTIC_REGEX =
   /\b(acoustic|unplugged|stripped|piano\s*version|orchestral\s*version)\b|[\(\[\{]\s*(?:acoustic|piano|orchestral)\s*[\)\]\}]|(?:\s+-\s+(?:acoustic|unplugged)\b)/i;
+const ACAPELLA_REGEX = /\b(a\s*capp?ella|acapp?ella|vocals?\s*only)\b/i;
 const INSTRUMENTAL_REGEX =
   /\b(instrumental|instrumen|karaoke|karoke|backing\s*track|minus\s*(?:one|1)|minusone|minus-one|minus-1|off[\s-]*vocals?|no\s*(?:lead\s*)?vocals?|without\s*(?:lead\s*)?vocals?|w\/o\s*(?:lead\s*)?vocals?|with\s*backing\s*vocals?|backing\s*vocals?\s*only|(?:lead\s*)?vocal\s*removed|accompaniment|singback|performance\s*track|tv\s*track|tanpa\s*vokal)\b|\binst(?:\.(?!\w)|\b)|(?:\s|^|[\(\[\{])-\s*1(?:\s|$|[\)\]\}])|(伴奏|原版伴奏|纯音乐|純音樂|輕音樂|轻音乐|器樂|器乐|伴唱|消音)/i;
 const SOLO_INSTRUMENT_ALBUM_REGEX = /(?:鋼琴|钢琴|薩克斯|萨克斯|小提琴|八音盒|古箏|古筝|吉他曲|純吉他|纯吉他)/i;
@@ -194,6 +195,64 @@ export function normalizeComparableTitle(rawTitle = '') {
   return normalized.replace(NON_ALPHANUM_REGEX, '').trim();
 }
 
+const BRACKET_SEGMENT_REGEX = /[\(\[\{【〔〈《「『]([^\)\]\}】〕〉》」』]+)[\)\]\}】〕〉》」』]/g;
+const BENIGN_TITLE_BRACKET_REGEX =
+  /^(?:(?:\d{4}\s+)?(?:digital\s+|hd\s+|new\s+|anniversary\s+)?remaster(?:ed)?(?:\s+\d{4})?|\d{4}(?:\s+(?:mix|version|remaster(?:ed)?))?|(?:explicit|clean|dirty)(?:\s+version)?|(?:(?:\d{4}\s+)?(?:album|single|original|lp|standard|studio|radio|stereo|mono)(?:\s+(?:version|ver\.?|mix))?)|(?:feat\.?|ft\.?|featuring|with)\b.*)$/i;
+const BENIGN_ALBUM_BRACKET_REGEX =
+  /^(?:(?:\d{4}\s+)?(?:digital\s+|hd\s+|new\s+|anniversary\s+)?remaster(?:ed)?(?:\s+\d{4})?|\d{4}|(?:explicit|clean|dirty)(?:\s+version)?|(?:original|standard|international|japan|uk|us|europe|digital)\s+(?:edition|version|release|album)|single|ep|lp|album|disc\s*\d+|cd\s*\d+)$/i;
+
+function extractBracketSegments(raw = '') {
+  const segments = [];
+  const text = String(raw || '');
+  BRACKET_SEGMENT_REGEX.lastIndex = 0;
+  let match = null;
+  while ((match = BRACKET_SEGMENT_REGEX.exec(text)) !== null) {
+    const seg = String(match[1] || '').trim();
+    if (seg) segments.push(seg);
+  }
+  return segments;
+}
+
+export function hasUnrequestedTitleParenthetical(targetTitle = '', candTitle = '', targetAlbum = null) {
+  const cleanCand = String(candTitle || '').replace(CN_MEDIA_TIE_IN_REGEX, '');
+  const segments = extractBracketSegments(cleanCand);
+  if (segments.length === 0) return false;
+
+  const targetNorm = normalizeComparableTitle(targetTitle);
+  const targetAlbumNorm = normalizeComparableTitle(targetAlbum || '');
+  const titleAliases = getTitleCrossScriptAliases(targetTitle);
+
+  for (const seg of segments) {
+    const strippedNoise = seg.replace(YOUTUBE_NOISE_REGEX, ' ');
+    if (!normalizeComparableTitle(strippedNoise)) continue;
+    if (BENIGN_TITLE_BRACKET_REGEX.test(seg)) continue;
+
+    const segNorm = normalizeComparableTitle(seg);
+    if ((targetNorm && targetNorm.includes(segNorm)) || (targetAlbumNorm && targetAlbumNorm.includes(segNorm))) {
+      continue;
+    }
+    if (titleAliases.some((a) => normalizeComparableTitle(a) === segNorm)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function hasUnrequestedAlbumParenthetical(targetAlbum = '', candAlbum = '') {
+  const segments = extractBracketSegments(candAlbum);
+  if (segments.length === 0) return false;
+
+  const targetAlbNorm = normalizeComparableTitle(targetAlbum);
+  for (const seg of segments) {
+    if (DELUXE_ALBUM_REGEX.test(seg) || BENIGN_ALBUM_BRACKET_REGEX.test(seg)) continue;
+    const segNorm = normalizeComparableTitle(seg);
+    if (!segNorm || (targetAlbNorm && targetAlbNorm.includes(segNorm))) continue;
+    return true;
+  }
+  return false;
+}
+
 export function detectEditions(title = '', album = null) {
   const rawTitle = String(title || '');
   const rawAlbum = album ? String(album) : '';
@@ -206,6 +265,7 @@ export function detectEditions(title = '', album = null) {
   if (REMIX_REGEX.test(text)) editions.add('remix');
   if (LIVE_REGEX.test(text)) editions.add('live');
   if (ACOUSTIC_REGEX.test(text)) editions.add('acoustic');
+  if (ACAPELLA_REGEX.test(text)) editions.add('acapella');
   if (INSTRUMENTAL_REGEX.test(text)) editions.add('instrumental');
   if (rawAlbum && SOLO_INSTRUMENT_ALBUM_REGEX.test(rawAlbum) && !SOLO_INSTRUMENT_ALBUM_REGEX.test(rawTitle)) {
     editions.add('instrumental');
@@ -587,6 +647,10 @@ export function scoreTrackCandidate({
     return 0;
   }
 
+  if (hasUnrequestedTitleParenthetical(targetTitle, candTitle, targetAlbum)) {
+    score = Math.max(0, score - 45);
+  }
+
   // 5. Strict studio duration comparison
   if (targetDurSecs > 0 && candDurSecs > 0) {
     const diff = Math.abs(targetDurSecs - candDurSecs);
@@ -618,8 +682,11 @@ export function scoreTrackCandidate({
       if (tClean && cClean) {
         const tHasDeluxe = DELUXE_ALBUM_REGEX.test(String(targetAlbum).toLowerCase());
         const cHasDeluxe = DELUXE_ALBUM_REGEX.test(cLower);
+        const candHasExtraAlbTag = hasUnrequestedAlbumParenthetical(targetAlbum, candAlbum);
 
-        if (tClean === cClean) {
+        if (candHasExtraAlbTag) {
+          score = Math.max(0, score - 25);
+        } else if (tClean === cClean) {
           score += !cHasDeluxe ? 65 : tHasDeluxe ? 45 : 30;
         } else if (isValidAlbumContainment(targetAlbum, candAlbum, { tHasDeluxe, cHasDeluxe })) {
           score += !cHasDeluxe ? 35 : tHasDeluxe ? 25 : 20;

@@ -7,6 +7,8 @@ import {
   computeAlbumTitleMinIds,
   detectEditions,
   doesArtistMatch,
+  hasUnrequestedAlbumParenthetical,
+  hasUnrequestedTitleParenthetical,
   isExcludedDurationByCrossProviderOracle,
   isValidTitleContainment,
   isValidAlbumContainment,
@@ -1058,4 +1060,161 @@ test('systemic word-boundary/coverage title & album containment and duet artist 
   });
   assert.equal(duetScore, 255);
   assert.equal(soloCreditScore, 230);
+});
+
+test('HYBS Tip Toe regression: live/session/slow-reverb/acapella/encore editions and unrequested parentheticals', () => {
+  // 1. Live / session / slow&reverb / acapella / encore edition detection
+  assert.equal(detectEditions('Tip Toe (Well Done Day 2)', 'Tip Toe (Side Dish)').has('live'), true);
+  assert.equal(detectEditions('Tip Toe (home session)', 'Tip Toe (home session)').has('live'), true);
+  assert.equal(detectEditions('Rockstar', 'Well Done Concert').has('live'), true);
+  assert.equal(detectEditions('Ride (Encore)', 'Well Done Concert').has('live'), true);
+  assert.equal(detectEditions('Tip Toe (slow & reverb)', 'Tip Toe (Side Dish)').has('remix'), true);
+  assert.equal(detectEditions('Tip Toe (ACAPELLA)', 'Tip Toe (Side Dish)').has('acapella'), true);
+
+  // Legitimate words/titles must not trigger false positives
+  assert.equal(detectEditions('Piano Concerto No. 2', 'Piano Concerto No. 2').has('live'), false);
+  assert.equal(detectEditions('Slow Hands', 'Flicker').has('remix'), false);
+
+  // 2. Exact HYBS Tip Toe studio vs live/alternate rejects for both targetAlbum='Tip Toe' and null
+  for (const album of ['Tip Toe', null]) {
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle: 'Tip Toe',
+        targetArtist: 'HYBS',
+        targetDurSecs: 225,
+        targetAlbum: album,
+        candId: 'kuwo_391897429',
+        candTitle: 'Tip Toe (Well Done Day 2)',
+        candArtist: 'HYBS',
+        candDurSecs: 232,
+        candAlbum: 'Tip Toe (Side Dish)',
+      }),
+      0
+    );
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle: 'Tip Toe',
+        targetArtist: 'HYBS',
+        targetDurSecs: 225,
+        targetAlbum: album,
+        candId: 'kuwo_391897498',
+        candTitle: 'Tip Toe (slow & reverb)',
+        candArtist: 'HYBS',
+        candDurSecs: 287,
+        candAlbum: 'Tip Toe (Side Dish)',
+      }),
+      0
+    );
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle: 'Tip Toe',
+        targetArtist: 'HYBS',
+        targetDurSecs: 225,
+        targetAlbum: album,
+        candId: '164306956692058112',
+        candTitle: 'Tip Toe (ACAPELLA)',
+        candArtist: 'HYBS',
+        candDurSecs: 196,
+        candAlbum: 'Tip Toe (Side Dish)',
+      }),
+      0
+    );
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle: 'Tip Toe',
+        targetArtist: 'HYBS',
+        targetDurSecs: 225,
+        targetAlbum: album,
+        candId: 'kuwo_304554104',
+        candTitle: 'Tip Toe (home session)',
+        candArtist: 'HYBS',
+        candDurSecs: 201,
+        candAlbum: 'Tip Toe (home session)',
+      }),
+      0
+    );
+    assert.equal(
+      scoreTrackCandidate({
+        targetTitle: 'Tip Toe',
+        targetArtist: 'HYBS',
+        targetDurSecs: 225,
+        targetAlbum: album,
+        candId: '164306960533966848',
+        candTitle: 'Tip Toe',
+        candArtist: 'HYBS',
+        candDurSecs: 234,
+        candAlbum: 'Well Done Concert',
+      }),
+      0
+    );
+  }
+
+  // Symmetric matching when an edition is explicitly requested
+  assert.ok(
+    scoreTrackCandidate({
+      targetTitle: 'Tip Toe (Well Done Day 2)',
+      targetArtist: 'HYBS',
+      targetDurSecs: 232,
+      targetAlbum: 'Tip Toe (Side Dish)',
+      candId: 'kuwo_391897429',
+      candTitle: 'Tip Toe (Well Done Day 2)',
+      candArtist: 'HYBS',
+      candDurSecs: 232,
+      candAlbum: 'Tip Toe (Side Dish)',
+    }) >= 200
+  );
+  assert.ok(
+    scoreTrackCandidate({
+      targetTitle: 'Tip Toe (ACAPELLA)',
+      targetArtist: 'HYBS',
+      targetDurSecs: 196,
+      targetAlbum: 'Tip Toe (Side Dish)',
+      candId: '164306956692058112',
+      candTitle: 'Tip Toe (ACAPELLA)',
+      candArtist: 'HYBS',
+      candDurSecs: 196,
+      candAlbum: 'Tip Toe (Side Dish)',
+    }) >= 200
+  );
+
+  // 3. Unrequested title/album parenthetical helpers reject ambiguous subtitle variants even at exact duration
+  assert.equal(hasUnrequestedTitleParenthetical('Tip Toe', 'Tip Toe (Tokyo Dome)', 'Tip Toe'), true);
+  assert.equal(hasUnrequestedAlbumParenthetical('Tip Toe', 'Tip Toe (Side Dish)'), true);
+  assert.equal(
+    scoreTrackCandidate({
+      targetTitle: 'Tip Toe',
+      targetArtist: 'HYBS',
+      targetDurSecs: 225,
+      targetAlbum: 'Tip Toe',
+      candId: 'ambig_1',
+      candTitle: 'Tip Toe (Tokyo Dome)',
+      candArtist: 'HYBS',
+      candDurSecs: 225,
+      candAlbum: 'Tip Toe (Side Dish)',
+    }),
+    120
+  );
+
+  // Benign tags remain unpenalized
+  assert.equal(hasUnrequestedTitleParenthetical('Tip Toe', 'Tip Toe (2024 Remaster)', 'Tip Toe'), false);
+  assert.equal(hasUnrequestedTitleParenthetical('Tip Toe', 'Tip Toe (1984 Single Mix)', 'Tip Toe'), false);
+  assert.equal(hasUnrequestedAlbumParenthetical('Tip Toe', 'Tip Toe (Explicit)'), false);
+  assert.equal(hasUnrequestedAlbumParenthetical('Tip Toe', 'Tip Toe (Deluxe Edition)'), false);
+
+  // Genuine studio FLAC resolves with top canonical score
+  assert.equal(
+    scoreTrackCandidate({
+      targetTitle: 'Tip Toe',
+      targetArtist: 'HYBS',
+      targetDurSecs: 225,
+      targetAlbum: 'Tip Toe',
+      candId: '155584748893245440',
+      candTitle: 'Tip Toe',
+      candArtist: 'HYBS',
+      candDurSecs: 225,
+      candIsrc: 'FRX762361935',
+      candAlbum: 'Tip Toe',
+    }),
+    255
+  );
 });

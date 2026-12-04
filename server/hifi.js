@@ -137,6 +137,10 @@ const unmatchedTrackCache = new Map();
 const inFlightServerResolves = new Map();
 const kuwoAlbumCache = new Map();
 const kuwoAlbumInFlight = new Map();
+const monochromeReleaseCache = new Map();
+const monochromeReleaseInFlight = new Map();
+const MONOCHROME_RELEASE_CACHE_MAX = 500;
+const MONOCHROME_RELEASE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const activeFileReaders = new Map();
 let lastStreamStartAt = 0;
 let pruneInFlight = null;
@@ -236,6 +240,8 @@ export function resetProviderCircuitStateForTest() {
   unmatchedTrackCache.clear();
   resolvedTrackCache.clear();
   inFlightServerResolves.clear();
+  monochromeReleaseCache.clear();
+  monochromeReleaseInFlight.clear();
 }
 
 function setBoundedMapEntry(map, key, val, maxEntries) {
@@ -670,6 +676,60 @@ export async function getMonochromeAlbum(releaseId) {
       };
     })
     .filter(Boolean);
+}
+
+async function fetchMonochromeReleaseTitle(releaseId) {
+  const id = String(releaseId || '').trim();
+  if (!id) return '';
+
+  const cached = monochromeReleaseCache.get(id);
+  if (cached && Date.now() - cached.ts < MONOCHROME_RELEASE_CACHE_TTL_MS) {
+    return cached.title || '';
+  }
+  if (monochromeReleaseInFlight.has(id)) {
+    return monochromeReleaseInFlight.get(id);
+  }
+  if (isMonochromeInCooldown()) return '';
+
+  const job = (async () => {
+    try {
+      await paceMonochromeRequest();
+      const res = await fetchWithTimeout(
+        `${TRACKS_BASE_URL}/releases/${encodeURIComponent(id)}`,
+        { headers: { 'User-Agent': CHROME_130_UA, Accept: 'application/json' } },
+        3500
+      );
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) {
+          recordMonochromeFailure(res.status === 429);
+        }
+        try { await res.body?.cancel?.(); } catch {}
+        return '';
+      }
+      const r = await res.json();
+      recordMonochromeSuccess();
+      const title = String(r?.title || '').trim();
+      setBoundedMapEntry(
+        monochromeReleaseCache,
+        id,
+        { ts: Date.now(), title: title ? detachString(title) : '' },
+        MONOCHROME_RELEASE_CACHE_MAX
+      );
+      return title;
+    } catch {
+      recordMonochromeFailure(false);
+      return '';
+    }
+  })();
+
+  monochromeReleaseInFlight.set(id, job);
+  try {
+    return await job;
+  } finally {
+    if (monochromeReleaseInFlight.get(id) === job) {
+      monochromeReleaseInFlight.delete(id);
+    }
+  }
 }
 
 function hasPlayableBacking(trackId) {
@@ -1210,7 +1270,7 @@ export async function resolveHifiTrack({
               candTitle: cached.title,
               candArtist: cached.artist,
               candDurSecs: cached.duration || 0,
-              candAlbum: cached.album || null,
+              candAlbum: cached.candAlbum || cached.album || null,
               parsedMeta: meta,
             });
             if (cachedScore < 140) {
@@ -1271,6 +1331,7 @@ export async function resolveHifiTrack({
           title: cand.title,
           artist: cand.artist,
           album: targetAlbum || null,
+          cand_album: cand.album || null,
           duration: cand.duration || targetDur,
           source,
           match_score: score,
@@ -1293,6 +1354,7 @@ export async function resolveHifiTrack({
             title: cand.title,
             artist: cand.artist,
             album: targetAlbum || null,
+            cand_album: cand.album || null,
             duration: cand.duration || targetDur,
             source,
             match_score: score,
@@ -1316,6 +1378,7 @@ export async function resolveHifiTrack({
           title: cand.title,
           artist: cand.artist,
           album: targetAlbum || null,
+          cand_album: cand.album || null,
           duration: cand.duration || targetDur,
           source,
           match_score: score,
@@ -1347,6 +1410,7 @@ export async function resolveHifiTrack({
         title: cand.title,
         artist: cand.artist,
         album: targetAlbum || null,
+        cand_album: cand.album || null,
         duration: cand.duration || targetDur,
         source,
         match_score: score,
@@ -1361,6 +1425,7 @@ export async function resolveHifiTrack({
         title: result.title,
         artist: result.artist,
         album: result.album,
+        candAlbum: result.cand_album || null,
         duration: result.duration,
         source: result.source,
         matchScore: result.match_score,
@@ -1613,6 +1678,7 @@ export async function resolveHifiTrack({
           title: t.title || '',
           artist: artistStr,
           album: t.album_title || releaseMap.get(t.releaseId) || '',
+          releaseId: String(t.releaseId || '').trim(),
           duration: t.duration ? parseDurationToSecs(t.duration) : 0,
           isrc: t.isrc || null,
         };
@@ -1643,9 +1709,35 @@ export async function resolveHifiTrack({
 
     if (monoQualified.length > 0) {
       monoQualified.sort(
-        (a, b) => b.score - a.score || parseNumericTrackId(a.cand.rawId) - parseNumericTrackId(b.cand.rawId)
+        (a, b) =>
+          b.score - a.score ||
+          durDistanceFromTarget(a.cand) - durDistanceFromTarget(b.cand) ||
+          parseNumericTrackId(a.cand.rawId) - parseNumericTrackId(b.cand.rawId)
       );
-      for (const { cand, score } of monoQualified.slice(0, 2)) {
+      for (const entry of monoQualified.slice(0, 4)) {
+        const { cand } = entry;
+        let { score } = entry;
+        if (!cand.album && cand.releaseId) {
+          const hydratedAlbum = await fetchMonochromeReleaseTitle(cand.releaseId);
+          if (hydratedAlbum) {
+            cand.album = hydratedAlbum;
+            score = scoreTrackCandidate({
+              targetTitle: cleanTitle,
+              targetArtist,
+              targetDurSecs: targetDur,
+              targetIsrc: isrc,
+              targetAlbum,
+              candId: cand.rawId,
+              candTitle: cand.title,
+              candArtist: cand.artist,
+              candDurSecs: cand.duration,
+              candIsrc: cand.isrc,
+              candAlbum: hydratedAlbum,
+              parsedMeta: meta,
+            });
+            if (score < 140) continue;
+          }
+        }
         const verified = await tryVerifyCandidate(cand, null, 'monochrome', score);
         if (verified) return cacheMatchResult(verified);
       }
