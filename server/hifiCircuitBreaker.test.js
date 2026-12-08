@@ -103,10 +103,10 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
       return;
     }
 
-    if (reqUrl.pathname.startsWith('/mono/')) {
-      monoCalls += 1;
-      res.writeHead(500);
-      res.end('Internal Error');
+    if (reqUrl.pathname.startsWith('/mono/') || reqUrl.pathname.startsWith('/vkeys/') || reqUrl.pathname.startsWith('/gdstudio/')) {
+      if (reqUrl.pathname.startsWith('/mono/')) monoCalls += 1;
+      res.writeHead(reqUrl.pathname.startsWith('/vkeys/') ? 200 : 500, reqUrl.pathname.startsWith('/vkeys/') ? { 'Content-Type': 'application/json' } : undefined);
+      res.end(reqUrl.pathname.startsWith('/vkeys/') ? JSON.stringify({ code: 200, data: [] }) : 'Internal Error');
       return;
     }
 
@@ -129,6 +129,12 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
     if (u.startsWith('https://tracks.monochrome.st/')) {
       const redirected = u.replace('https://tracks.monochrome.st/', `http://127.0.0.1:${port}/mono/`);
       return origFetch(redirected, opts);
+    }
+    if (u.startsWith('https://api.vkeys.cn/')) {
+      return origFetch(`http://127.0.0.1:${port}/vkeys/`, opts);
+    }
+    if (u.startsWith('https://music-api.gdstudio.xyz/')) {
+      return origFetch(`http://127.0.0.1:${port}/gdstudio/`, opts);
     }
     return origFetch(url, opts);
   };
@@ -323,6 +329,18 @@ test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and 
       return;
     }
 
+    if (reqUrl.pathname.startsWith('/vkeys/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 200, data: [] }));
+      return;
+    }
+
+    if (reqUrl.pathname.startsWith('/gdstudio/')) {
+      res.writeHead(503);
+      res.end('Unavailable');
+      return;
+    }
+
     if (reqUrl.pathname.startsWith('/mono/track/')) {
       monoTrackCalls += 1;
       if (monoReturn502) {
@@ -360,6 +378,12 @@ test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and 
     if (u.startsWith('https://tracks.monochrome.st/')) {
       const redirected = u.replace('https://tracks.monochrome.st/', `http://127.0.0.1:${port}/mono/`);
       return origFetch(redirected, opts);
+    }
+    if (u.startsWith('https://api.vkeys.cn/')) {
+      return origFetch(`http://127.0.0.1:${port}/vkeys/`, opts);
+    }
+    if (u.startsWith('https://music-api.gdstudio.xyz/')) {
+      return origFetch(`http://127.0.0.1:${port}/gdstudio/`, opts);
     }
     return origFetch(url, opts);
   };
@@ -441,6 +465,255 @@ test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and 
     assert.equal(monoTrackCalls, 1, 'Monochrome 502 must open breaker and avoid retrying or looping all 4 candidates');
     assert.ok(deltaElapsed < 1500, `Expected fast fail on Monochrome 502 (<1500ms), took ${deltaElapsed}ms`);
     assert.ok(getProviderCircuitState().monochrome.cooldownUntil > Date.now(), 'Expected Monochrome breaker open');
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise((r) => mockServer.close(r));
+    if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
+    else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    try {
+      fs.rmSync(tmpCacheDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test('NetEase Direct fallback (vkeys + 163.com detail + gdstudio FLAC) resolves cleanly and validates VIP previews', async () => {
+  const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-ne-direct-'));
+  process.env.HIFI_CACHE_DIR = tmpCacheDir;
+
+  let vkeysCalls = 0;
+  let detailCalls = 0;
+  let gdstudioUrlCalls = 0;
+  let gdstudioReturn503 = false;
+  let monoSearchCalls = 0;
+
+  const flacPayload = Buffer.alloc(320 * 1024, 0x77);
+  Buffer.from('fLaC\x00\x00\x00\x22\x10\x00\x10\x00\x00\x00\x00\x00').copy(flacPayload, 0);
+
+  const mockServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+
+    if (reqUrl.pathname === '/kuwo/search') {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: -1, msg: 'fail', data: null }));
+      });
+      return;
+    }
+
+    if (reqUrl.pathname === '/vkeys') {
+      vkeysCalls += 1;
+      const word = reqUrl.searchParams.get('word') || '';
+      const isSecond = word.includes('Song Two') || word.includes('Song Three');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          code: 200,
+          data: [
+            {
+              id: isSecond ? 2048710999 : 2048710387,
+              song: isSecond ? (word.includes('Three') ? 'Song Three' : 'Song Two') : 'Tip Toe',
+              singer: isSecond ? 'Fallback Band' : 'HYBS',
+              album: isSecond ? 'Studio LP' : 'Tip Toe',
+            },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/netease/detail') {
+      detailCalls += 1;
+      const idsParam = reqUrl.searchParams.get('ids') || '[]';
+      const ids = JSON.parse(idsParam);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          songs: ids.map((id) => ({
+            id,
+            name: id === 2048710387 ? 'Tip Toe' : 'Song Two',
+            artists: [{ name: id === 2048710387 ? 'HYBS' : 'Fallback Band' }],
+            album: { name: id === 2048710387 ? 'Tip Toe' : 'Studio LP' },
+            duration: id === 2048710387 ? 225000 : 210000,
+          })),
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/gdstudio') {
+      gdstudioUrlCalls += 1;
+      if (gdstudioReturn503) {
+        res.writeHead(503, { 'Content-Type': 'text/html' });
+        res.end('<html>503 Service Temporarily Unavailable</html>');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          url: `http://127.0.0.1:${mockServer.address().port}/cdn/2048710387.flac`,
+          br: 845,
+          size: 23749472,
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/cdn/2048710387.flac') {
+      res.writeHead(200, {
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': String(flacPayload.length),
+      });
+      res.end(flacPayload);
+      return;
+    }
+
+    if (reqUrl.pathname.startsWith('/mono/search')) {
+      monoSearchCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          tracks: [
+            {
+              trackId: '555000111',
+              title: 'Song Three',
+              artistNames: ['Fallback Band'],
+              album_title: 'Studio LP',
+              duration: 210000,
+            },
+          ],
+          releases: [],
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname.startsWith('/mono/track/')) {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(flacPayload.length),
+      });
+      res.end(flacPayload);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = mockServer.address().port;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = typeof url === 'string' ? url : url?.url || '';
+    if (u.startsWith('https://flac.music.hi.cn/')) {
+      return origFetch(`http://127.0.0.1:${port}/kuwo/search`, opts);
+    }
+    if (u.startsWith('https://api.vkeys.cn/')) {
+      const parsed = new URL(u);
+      return origFetch(`http://127.0.0.1:${port}/vkeys${parsed.search}`, opts);
+    }
+    if (u.startsWith('https://music.163.com/api/song/detail/')) {
+      const parsed = new URL(u);
+      return origFetch(`http://127.0.0.1:${port}/netease/detail${parsed.search}`, opts);
+    }
+    if (u.startsWith('https://music-api.gdstudio.xyz/')) {
+      const parsed = new URL(u);
+      return origFetch(`http://127.0.0.1:${port}/gdstudio${parsed.search}`, opts);
+    }
+    if (u.startsWith('https://tracks.monochrome.st/')) {
+      const redirected = u.replace('https://tracks.monochrome.st/', `http://127.0.0.1:${port}/mono/`);
+      return origFetch(redirected, opts);
+    }
+    return origFetch(url, opts);
+  };
+
+  try {
+    const {
+      resolveHifiTrack,
+      validateGdStudioFlacResponse,
+      getProviderCircuitState,
+      resetProviderCircuitStateForTest,
+    } = await import(`./hifi.js?nedirect=${Date.now()}`);
+    resetProviderCircuitStateForTest();
+
+    // 1. Unit checks for validateGdStudioFlacResponse
+    assert.equal(
+      validateGdStudioFlacResponse(
+        { url: 'https://m801.music.126.net/test.flac', br: 845, size: 23749472 },
+        225
+      ).ok,
+      true
+    );
+    assert.equal(
+      validateGdStudioFlacResponse({ url: 'https://m801.music.126.net/test.mp3', br: 320, size: 8000000 }, 225).ok,
+      false
+    );
+    assert.equal(
+      validateGdStudioFlacResponse({ url: 'https://m801.music.126.net/test.flac', br: 320, size: 20000000 }, 225).ok,
+      false
+    );
+    assert.equal(
+      validateGdStudioFlacResponse({ url: 'https://m801.music.126.net/test.flac', br: 900, size: 150000 }, 225).ok,
+      false
+    );
+    // 30s VIP preview (~3.2MB at 850kbps for a 225s track) must be rejected
+    assert.equal(
+      validateGdStudioFlacResponse({ url: 'https://m801.music.126.net/preview.flac', br: 850, size: 3200000 }, 225).ok,
+      false
+    );
+
+    // 2. Full resolveHifiTrack resolution via NetEase Direct fallback when Hi.cn is down
+    const rTipToe = await resolveHifiTrack({
+      songId: 'ne_tiptoe',
+      title: 'Tip Toe',
+      channel: 'HYBS',
+      duration: '3:45',
+      album: 'Tip Toe',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(rTipToe.matched, true);
+    assert.equal(rTipToe.hifi_id, 'wyy_2048710387');
+    assert.equal(rTipToe.source, 'wyy');
+    assert.equal(rTipToe.match_score, 255);
+    assert.equal(vkeysCalls, 1);
+    assert.equal(detailCalls, 1);
+    assert.equal(gdstudioUrlCalls, 1);
+    assert.equal(monoSearchCalls, 0, 'Should resolve via NetEase Direct before Monochrome');
+
+    // 3. When GDStudio returns 503, breaker opens and next song skips GDStudio in 0ms to Monochrome
+    gdstudioReturn503 = true;
+    const rTwo = await resolveHifiTrack({
+      songId: 'ne_two',
+      title: 'Song Two',
+      channel: 'Fallback Band',
+      duration: '3:30',
+      album: 'Studio LP',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(rTwo.matched, false);
+    assert.ok(getProviderCircuitState().gdstudio.cooldownUntil > Date.now(), 'Expected GDStudio breaker open');
+
+    const gdCallsBeforeThree = gdstudioUrlCalls;
+    const vkeysBeforeThree = vkeysCalls;
+    const rThree = await resolveHifiTrack({
+      songId: 'ne_three',
+      title: 'Song Three',
+      channel: 'Fallback Band',
+      duration: '3:30',
+      album: 'Studio LP',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(rThree.matched, true);
+    assert.equal(rThree.source, 'monochrome');
+    assert.equal(rThree.hifi_id, '555000111');
+    assert.equal(gdstudioUrlCalls, gdCallsBeforeThree, 'GDStudio URL must be skipped while breaker open');
+    assert.equal(vkeysCalls, vkeysBeforeThree, 'Vkeys/GDStudio section must be skipped in 0ms while GDStudio breaker open');
   } finally {
     globalThis.fetch = origFetch;
     await new Promise((r) => mockServer.close(r));

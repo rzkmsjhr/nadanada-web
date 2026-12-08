@@ -37,6 +37,9 @@ const __dirname = path.dirname(__filename);
 const TRACKS_BASE_URL = 'https://tracks.monochrome.st';
 const KUWO_SEARCH_URL = 'https://flac.music.hi.cn/ajax.php?act=search';
 const KUWO_GET_URL = 'https://flac.music.hi.cn/ajax.php?act=getUrl';
+const VKEYS_NETEASE_SEARCH_URL = 'https://api.vkeys.cn/v2/music/netease';
+const NETEASE_SONG_DETAIL_URL = 'https://music.163.com/api/song/detail/';
+const GDSTUDIO_API_URL = 'https://music-api.gdstudio.xyz/api.php';
 const MIN_VALID_FLAC_BYTES = 250_000;
 
 const HIFI_CACHE_DIR = process.env.HIFI_CACHE_DIR
@@ -149,9 +152,22 @@ setR2BackgroundDeferCheck(
   () => activeCoordinators.size > 0 || Date.now() - lastStreamStartAt < 3500
 );
 
-// Monochrome & Hi.cn outbound pacing and escalating fast-fail circuit breakers
+// Monochrome, Hi.cn, Vkeys & GDStudio outbound pacing and escalating fast-fail circuit breakers
 const MONOCHROME_COOLDOWN_MS = [15_000, 60_000, 120_000];
 const HICN_PLATFORM_COOLDOWN_MS = [60_000, 120_000];
+const GDSTUDIO_COOLDOWN_MS = [15_000, 60_000, 120_000];
+const VKEYS_COOLDOWN_MS = [30_000, 120_000];
+
+const gdstudioPoolState = {
+  failCount: 0,
+  cooldownUntil: 0,
+  nextRequestSlot: 0,
+};
+
+const vkeysPoolState = {
+  failCount: 0,
+  cooldownUntil: 0,
+};
 
 const monochromePoolState = {
   failCount: 0,
@@ -244,11 +260,56 @@ async function waitForMonochromeAvailability() {
   return !isMonochromeInCooldown();
 }
 
+async function paceGdStudioRequest() {
+  const minSpacingMs = 1100;
+  const now = Date.now();
+  const slot = Math.max(now, gdstudioPoolState.nextRequestSlot);
+  gdstudioPoolState.nextRequestSlot = slot + minSpacingMs;
+  const waitMs = slot - now;
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+}
+
+function isGdStudioInCooldown() {
+  return Date.now() < gdstudioPoolState.cooldownUntil;
+}
+
+function recordGdStudioSuccess() {
+  gdstudioPoolState.failCount = 0;
+  gdstudioPoolState.cooldownUntil = 0;
+}
+
+function recordGdStudioFailure() {
+  gdstudioPoolState.failCount += 1;
+  const idx = Math.min(gdstudioPoolState.failCount - 1, GDSTUDIO_COOLDOWN_MS.length - 1);
+  gdstudioPoolState.cooldownUntil = Date.now() + GDSTUDIO_COOLDOWN_MS[idx];
+}
+
+function isVkeysInCooldown() {
+  return Date.now() < vkeysPoolState.cooldownUntil;
+}
+
+function recordVkeysSuccess() {
+  vkeysPoolState.failCount = 0;
+  vkeysPoolState.cooldownUntil = 0;
+}
+
+function recordVkeysFailure() {
+  vkeysPoolState.failCount += 1;
+  if (vkeysPoolState.failCount >= 2) {
+    const idx = Math.min(vkeysPoolState.failCount - 2, VKEYS_COOLDOWN_MS.length - 1);
+    vkeysPoolState.cooldownUntil = Date.now() + VKEYS_COOLDOWN_MS[idx];
+  }
+}
+
 export function getProviderCircuitState() {
   return {
     monochrome: { ...monochromePoolState },
     kuwo: { ...getHiCnPlatformState('kuwo') },
     wyy: { ...getHiCnPlatformState('wyy') },
+    gdstudio: { ...gdstudioPoolState },
+    vkeys: { ...vkeysPoolState },
   };
 }
 
@@ -256,6 +317,11 @@ export function resetProviderCircuitStateForTest() {
   monochromePoolState.failCount = 0;
   monochromePoolState.cooldownUntil = 0;
   monochromePoolState.nextRequestSlot = 0;
+  gdstudioPoolState.failCount = 0;
+  gdstudioPoolState.cooldownUntil = 0;
+  gdstudioPoolState.nextRequestSlot = 0;
+  vkeysPoolState.failCount = 0;
+  vkeysPoolState.cooldownUntil = 0;
   for (const st of Object.values(hiCnPlatformState)) {
     st.failCount = 0;
     st.cooldownUntil = 0;
@@ -1057,6 +1123,225 @@ async function getHiCnFlacUrl(platform, candidate, expectedDurSecs = 0) {
 }
 
 /**
+ * Validate a GDStudio `types=url` response for lossless FLAC quality and reject VIP 30s previews.
+ */
+export function validateGdStudioFlacResponse(data, expectedDurSecs = 0) {
+  const url = String(data?.url || '').trim();
+  const br = Number(data?.br) || 0;
+  const size = Number(data?.size) || 0;
+
+  if (!url) {
+    return { ok: false, url: null, br, size, reason: 'Empty stream URL in GDStudio response' };
+  }
+  if (!isValidKuwoFlacUrl(url)) {
+    return { ok: false, url: null, br, size, reason: 'Invalid or lossy stream URL from GDStudio' };
+  }
+  if (br > 0 && br < 500) {
+    return { ok: false, url: null, br, size, reason: `GDStudio returned lossy bitrate (${br} kbps)` };
+  }
+  if (size > 0 && size < MIN_VALID_FLAC_BYTES) {
+    return { ok: false, url: null, br, size, reason: `GDStudio returned tiny file (${size} bytes)` };
+  }
+  if (expectedDurSecs > 45 && br > 0 && size > 0) {
+    const estSecs = (size * 8) / (br * 1000);
+    if (estSecs < expectedDurSecs * 0.65) {
+      return {
+        ok: false,
+        url: null,
+        br,
+        size,
+        reason: `GDStudio returned short preview clip (${Math.round(estSecs)}s vs ${expectedDurSecs}s)`,
+      };
+    }
+  }
+  return { ok: true, url, br, size, reason: null };
+}
+
+async function searchVkeysNetease(query, limit = 10) {
+  if (isVkeysInCooldown()) {
+    return { ok: false, list: [], skippedByBreaker: true };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${VKEYS_NETEASE_SEARCH_URL}?word=${encodeURIComponent(query)}&num=${limit}`,
+      { headers: { 'User-Agent': CHROME_130_UA, Accept: 'application/json' } },
+      4000
+    );
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      recordVkeysFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    const rawText = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      recordVkeysFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    if (data?.code === 200 && Array.isArray(data.data)) {
+      recordVkeysSuccess();
+      const list = data.data
+        .map((item) => ({
+          id: String(item?.id ?? '').trim(),
+          name: String(item?.song || '').trim(),
+          artist: String(item?.singer || '').trim(),
+          album_name: String(item?.album || '').trim(),
+        }))
+        .filter((x) => x.id && x.name);
+      return { ok: true, list, skippedByBreaker: false };
+    }
+    recordVkeysFailure();
+    return { ok: false, list: [], skippedByBreaker: false };
+  } catch {
+    recordVkeysFailure();
+    return { ok: false, list: [], skippedByBreaker: false };
+  }
+}
+
+async function searchGdStudioNetease(query, count = 10) {
+  if (isGdStudioInCooldown()) {
+    return { ok: false, list: [], skippedByBreaker: true };
+  }
+  try {
+    await paceGdStudioRequest();
+    const res = await fetchWithTimeout(
+      `${GDSTUDIO_API_URL}?types=search&source=netease&name=${encodeURIComponent(query)}&count=${count}&pages=1`,
+      { headers: { 'User-Agent': CHROME_130_UA, Accept: 'application/json' } },
+      5000
+    );
+    if (res.status === 429 || res.status >= 500 || !res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      recordGdStudioFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    const rawText = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      recordGdStudioFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    if (!Array.isArray(data)) {
+      recordGdStudioFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    recordGdStudioSuccess();
+    const list = data
+      .map((x) => ({
+        id: String(x?.url_id || x?.id || '').trim(),
+        name: String(x?.name || '').trim(),
+        artist: Array.isArray(x?.artist) ? x.artist.filter(Boolean).join(', ') : String(x?.artist || '').trim(),
+        album_name: String(x?.album || '').trim(),
+      }))
+      .filter((x) => x.id && x.name);
+    return { ok: true, list, skippedByBreaker: false };
+  } catch {
+    recordGdStudioFailure();
+    return { ok: false, list: [], skippedByBreaker: false };
+  }
+}
+
+async function fetchNeteaseSongDetails(ids = []) {
+  const cleanIds = [];
+  for (const id of ids) {
+    const clean = String(id || '').trim();
+    if (/^\d+$/.test(clean) && !cleanIds.includes(clean)) {
+      cleanIds.push(clean);
+      if (cleanIds.length >= 10) break;
+    }
+  }
+  const detailMap = new Map();
+  if (cleanIds.length === 0) return detailMap;
+
+  try {
+    const res = await fetchWithTimeout(
+      `${NETEASE_SONG_DETAIL_URL}?ids=[${cleanIds.join(',')}]`,
+      {
+        headers: {
+          'User-Agent': CHROME_130_UA,
+          Accept: 'application/json',
+          Referer: 'https://music.163.com/',
+        },
+      },
+      3500
+    );
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      return detailMap;
+    }
+    const data = await res.json();
+    for (const s of data?.songs || []) {
+      const sid = String(s?.id ?? '').trim();
+      if (!sid) continue;
+      detailMap.set(sid, {
+        duration: s?.duration ? Math.round(Number(s.duration) / 1000) : 0,
+        name: String(s?.name || '').trim(),
+        artist: (s?.artists || []).map((a) => String(a?.name || '').trim()).filter(Boolean).join(', '),
+        album: String(s?.album?.name || '').trim(),
+      });
+    }
+  } catch {}
+  return detailMap;
+}
+
+async function getGdStudioFlacUrl(songId, expectedDurSecs = 0) {
+  if (isGdStudioInCooldown()) {
+    return { ok: false, url: null, transient: true, reason: 'GDStudio in cooldown', skippedByBreaker: true };
+  }
+  try {
+    await paceGdStudioRequest();
+    const res = await fetchWithTimeout(
+      `${GDSTUDIO_API_URL}?types=url&source=netease&id=${encodeURIComponent(songId)}&br=999`,
+      { headers: { 'User-Agent': CHROME_130_UA, Accept: 'application/json' } },
+      6000
+    );
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      recordGdStudioFailure();
+      return {
+        ok: false,
+        url: null,
+        transient: true,
+        reason: `GDStudio HTTP ${res.status}`,
+        skippedByBreaker: isGdStudioInCooldown(),
+      };
+    }
+    const rawText = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      recordGdStudioFailure();
+      return {
+        ok: false,
+        url: null,
+        transient: true,
+        reason: 'GDStudio non-JSON response',
+        skippedByBreaker: isGdStudioInCooldown(),
+      };
+    }
+    recordGdStudioSuccess();
+    const validated = validateGdStudioFlacResponse(data, expectedDurSecs);
+    if (!validated.ok) {
+      return { ok: false, url: null, transient: false, reason: validated.reason, skippedByBreaker: false };
+    }
+    return { ok: true, url: validated.url, transient: false, reason: null, skippedByBreaker: false };
+  } catch (err) {
+    recordGdStudioFailure();
+    return {
+      ok: false,
+      url: null,
+      transient: true,
+      reason: err?.message || 'GDStudio network error',
+      skippedByBreaker: isGdStudioInCooldown(),
+    };
+  }
+}
+
+/**
  * Lightweight Range byte-header probe for background queue resolution (mode: 'probe').
  * Verifies real fLaC magic bytes, non-MP3 content-type, and >= 250KB file size
  * WITHOUT downloading the full 30-50 MB FLAC file into Altare RAM/disk.
@@ -1776,7 +2061,182 @@ export async function resolveHifiTrack({
       }
     }
 
-    // 3. Fallback Provider: Monochrome (up to 3 query passes, fast-fail on error or cooldown)
+    // 2b. Fallback Provider A: NetEase Direct (vkeys/gdstudio search + 163.com detail hydration + gdstudio FLAC URL)
+    let gdstudioDegraded = isGdStudioInCooldown();
+    if (!isGdStudioInCooldown()) {
+      const neQueries = [];
+      const pushNe = (q) => {
+        const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
+        if (trimmed && !neQueries.includes(trimmed)) neQueries.push(trimmed);
+      };
+      pushNe(`${channelClean} ${cleanTitle}`);
+      pushNe(`${stripLatinDiacritics(channelClean)} ${stripLatinDiacritics(cleanTitle)}`);
+      if (queries.length > 0) pushNe(queries[0]);
+
+      const neSeen = new Set();
+      const neRawList = [];
+      const neDetailCache = new Map();
+
+      const evaluateNeteaseDirect = async () => {
+        const missingDetailIds = [];
+        for (const item of neRawList) {
+          if (!neDetailCache.has(item.id) && !item._neDetailFetched) {
+            missingDetailIds.push(item.id);
+          }
+        }
+        if (missingDetailIds.length > 0) {
+          const details = await fetchNeteaseSongDetails(missingDetailIds);
+          for (const item of neRawList) {
+            if (missingDetailIds.includes(item.id)) item._neDetailFetched = true;
+            const det = details.get(item.id);
+            if (det) neDetailCache.set(item.id, det);
+          }
+        }
+
+        const hydratedList = neRawList.map((item) => {
+          const det = neDetailCache.get(item.id);
+          const name = det?.name || item.name || '';
+          const artist = det?.artist || item.artist || '';
+          const album_name = det?.album || item.album_name || '';
+          const duration = det?.duration || 0;
+          return {
+            id: item.id,
+            name,
+            effective_name: name,
+            artist,
+            album_name,
+            duration,
+            _searchIndex: item._searchIndex,
+          };
+        });
+
+        const neAlbumGroups = computeAlbumTitleMinIds(hydratedList, targetEditions, targetArtist, cleanTitle);
+        const qualified = [];
+        let bestScore = 0;
+
+        for (const h of hydratedList) {
+          const cand = {
+            id: `wyy_${h.id}`,
+            rawId: h.id,
+            raw: h,
+            title: h.name,
+            artist: h.artist,
+            album: h.album_name,
+            albumId: '',
+            trackNum: 0,
+            searchIndex: h._searchIndex,
+            duration: h.duration,
+          };
+
+          let sc = scoreTrackCandidate({
+            targetTitle: cleanTitle,
+            targetArtist,
+            targetDurSecs: targetDur,
+            targetIsrc: isrc,
+            targetAlbum,
+            candId: cand.id,
+            candTitle: cand.title,
+            candArtist: cand.artist,
+            candDurSecs: cand.duration,
+            candIsrc: null,
+            candAlbum: cand.album || null,
+            parsedMeta: meta,
+          });
+          if (sc === 0) continue;
+
+          sc = applyDuplicateTitleTrackPenalty(
+            sc,
+            cand.title,
+            cand.album,
+            h.id,
+            neAlbumGroups,
+            cand.duration,
+            0,
+            cand.searchIndex
+          );
+          if (sc >= 140) {
+            if (sc > bestScore) bestScore = sc;
+            qualified.push({ cand, score: sc });
+          }
+        }
+        return { qualified, bestScore };
+      };
+
+      const runNeteaseSearchQuery = async (q) => {
+        let searchRes = await searchVkeysNetease(q, 10);
+        if (!searchRes.ok || searchRes.list.length === 0) {
+          const gdSearchRes = await searchGdStudioNetease(q, 10);
+          if (gdSearchRes.ok) {
+            searchRes = gdSearchRes;
+          } else if (isGdStudioInCooldown()) {
+            gdstudioDegraded = true;
+          }
+        }
+        if (searchRes.ok) {
+          anyProviderSucceeded = true;
+          let added = false;
+          for (const raw of searchRes.list) {
+            if (!raw.id || neSeen.has(raw.id)) continue;
+            neSeen.add(raw.id);
+            neRawList.push({ ...raw, _searchIndex: neRawList.length });
+            added = true;
+          }
+          return added;
+        }
+        return false;
+      };
+
+      let neEval = { qualified: [], bestScore: 0 };
+      if (neQueries.length > 0) {
+        if (await runNeteaseSearchQuery(neQueries[0])) {
+          neEval = await evaluateNeteaseDirect();
+        }
+        if (neEval.bestScore < earlyExitThreshold && neQueries.length > 1 && !isGdStudioInCooldown()) {
+          if (await runNeteaseSearchQuery(neQueries[1])) {
+            neEval = await evaluateNeteaseDirect();
+          }
+        }
+      }
+
+      if (neEval.qualified.length > 0) {
+        neEval.qualified.sort(
+          (a, b) =>
+            b.score - a.score ||
+            durDistanceFromTarget(a.cand) - durDistanceFromTarget(b.cand) ||
+            a.cand.searchIndex - b.cand.searchIndex ||
+            parseNumericTrackId(a.cand.rawId) - parseNumericTrackId(b.cand.rawId)
+        );
+        for (const { cand, score } of neEval.qualified.slice(0, 2)) {
+          const cachedOnDisk = isValidCachedFlacFile(getCacheFilePath(cand.id));
+          const inR2 =
+            !cachedOnDisk &&
+            isR2Enabled() &&
+            (hasKnownR2Track(cand.id) || (await checkR2ObjectExists(cand.id)));
+          if (cachedOnDisk || inR2) {
+            const verified = await tryVerifyCandidate(cand, null, 'wyy', score);
+            if (verified) return cacheMatchResult(verified);
+            continue;
+          }
+          if (isGdStudioInCooldown()) {
+            gdstudioDegraded = true;
+            break;
+          }
+          const urlRes = await getGdStudioFlacUrl(cand.rawId, cand.duration || targetDur);
+          if (!urlRes.ok) {
+            if (urlRes.transient) hadTransientError = true;
+            if (isGdStudioInCooldown()) {
+              gdstudioDegraded = true;
+              break;
+            }
+            continue;
+          }
+          const verified = await tryVerifyCandidate(cand, urlRes.url, 'wyy', score);
+          if (verified) return cacheMatchResult(verified);
+        }
+      }
+    }
+
+    // 3. Fallback Provider B: Monochrome (up to 3 query passes, fast-fail on error or cooldown)
     const monoQueries = [];
     const pushMono = (q) => {
       const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
@@ -1915,9 +2375,11 @@ export async function resolveHifiTrack({
       const isDegraded = Boolean(
         kuwoDegraded ||
           wyyDegraded ||
+          gdstudioDegraded ||
           monoDegraded ||
           !isHiCnUsable('kuwo') ||
           !isHiCnUsable('wyy') ||
+          isGdStudioInCooldown() ||
           isMonochromeInCooldown()
       );
       const missTtlMs = isDegraded ? UNMATCHED_DEGRADED_TTL_MS : UNMATCHED_TTL_MS;
