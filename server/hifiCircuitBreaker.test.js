@@ -724,3 +724,114 @@ test('NetEase Direct fallback (vkeys + 163.com detail + gdstudio FLAC) resolves 
     } catch {}
   }
 });
+
+test('Monochrome 401 SESSION_REQUIRED fast-fails on first track attempt and trips cooldown breaker', async () => {
+  const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-mono-401-cb-'));
+  process.env.HIFI_CACHE_DIR = tmpCacheDir;
+
+  let monoTrackCalls = 0;
+  let monoSearchCalls = 0;
+
+  const mockServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    if (reqUrl.pathname === '/mono/search') {
+      monoSearchCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          tracks: [
+            { id: '401001', trackId: '401001', title: 'Locked Track', artistNames: ['Auth Band'], releaseId: '', duration: 210000 },
+            { id: '401002', trackId: '401002', title: 'Locked Track', artistNames: ['Auth Band'], releaseId: '', duration: 211000 },
+          ],
+          releases: [],
+        })
+      );
+      return;
+    }
+    if (reqUrl.pathname.startsWith('/mono/track/')) {
+      monoTrackCalls += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'SESSION_REQUIRED' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: -1, msg: 'fail', data: null }));
+  });
+
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = mockServer.address().port;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('https://flac.music.hi.cn/')) {
+      return origFetch(`http://127.0.0.1:${port}/hicn`, opts);
+    }
+    if (u.startsWith('https://api.vkeys.cn/') || u.startsWith('https://music-api.gdstudio.xyz/')) {
+      return new Response('down', { status: 503 });
+    }
+    if (u.startsWith('https://tracks.monochrome.st/')) {
+      const redirected = u.replace('https://tracks.monochrome.st/', `http://127.0.0.1:${port}/mono/`);
+      return origFetch(redirected, opts);
+    }
+    return origFetch(url, opts);
+  };
+
+  try {
+    const {
+      resolveHifiTrack,
+      getProviderCircuitState,
+      resetProviderCircuitStateForTest,
+    } = await import(`./hifi.js?mono401=${Date.now()}`);
+    resetProviderCircuitStateForTest();
+
+    // Play mode: 401 SESSION_REQUIRED on candidate 1 must open Monochrome breaker and skip candidate 2
+    const rPlay = await resolveHifiTrack({
+      songId: 'mono_401_play',
+      title: 'Locked Track',
+      channel: 'Auth Band',
+      duration: '3:30',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(rPlay.matched, false);
+    assert.equal(monoTrackCalls, 1, 'Play mode must stop after first 401 and not try second candidate');
+    assert.ok(getProviderCircuitState().monochrome.cooldownUntil > Date.now(), 'Expected Monochrome breaker open after 401');
+
+    // Subsequent lookup while breaker is open must make 0 additional Monochrome calls
+    const searchBefore = monoSearchCalls;
+    const rSecond = await resolveHifiTrack({
+      songId: 'mono_401_probe',
+      title: 'Locked Track Two',
+      channel: 'Auth Band',
+      duration: '3:30',
+      itemType: 'song',
+      mode: 'probe',
+    });
+    assert.equal(rSecond.matched, false);
+    assert.equal(monoSearchCalls, searchBefore, 'Monochrome search must be skipped while breaker is open');
+    assert.equal(monoTrackCalls, 1, 'Monochrome track must be skipped while breaker is open');
+
+    // Also verify probe mode opens Monochrome breaker on 401
+    resetProviderCircuitStateForTest();
+    await resolveHifiTrack({
+      songId: 'mono_401_probe_direct',
+      title: 'Locked Track',
+      channel: 'Auth Band',
+      duration: '3:30',
+      itemType: 'song',
+      mode: 'probe',
+    });
+    assert.equal(monoTrackCalls, 2, 'Probe mode must stop after first 401 and not try second candidate');
+    assert.ok(getProviderCircuitState().monochrome.cooldownUntil > Date.now(), 'Expected Monochrome breaker open after probe 401');
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise((r) => mockServer.close(r));
+    if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
+    else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    try {
+      fs.rmSync(tmpCacheDir, { recursive: true, force: true });
+    } catch {}
+  }
+});

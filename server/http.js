@@ -22,6 +22,9 @@ export const RELAY_ALLOWED_HOSTS = new Set([
   'flac.music.hi.cn',
   'search.kuwo.cn',
   'kworb.net',
+  'api.vkeys.cn',
+  'music.163.com',
+  'music-api.gdstudio.xyz',
 ]);
 
 let relayRoundRobinIdx = 0;
@@ -74,6 +77,17 @@ function isRelayRetryableStatus(status) {
   return status === 429 || status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
 }
 
+async function isRelayHostNotAllowedResponse(res) {
+  if (res.status !== 403) return false;
+  if (String(res.headers.get('x-relay-error') || '').toLowerCase() === 'host-not-allowed') {
+    return true;
+  }
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) return false;
+  const parsed = await res.clone().json().catch(() => null);
+  return parsed?.error === 'Target host not allowed';
+}
+
 export async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const { signal: externalSignal, bypassRelay: _ignored, ...restOptions } = options || {};
   const startedAt = Date.now();
@@ -100,7 +114,7 @@ export async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
         headers: relayHeaders,
         signal: relayTimer.signal,
       });
-      if (!isRelayRetryableStatus(relayRes.status)) {
+      if (!isRelayRetryableStatus(relayRes.status) && !(await isRelayHostNotAllowedResponse(relayRes))) {
         return relayRes;
       }
       await relayRes.body?.cancel?.();

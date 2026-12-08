@@ -117,6 +117,10 @@ test('handleHifiStream and ensureCachedFlac stream directly to disk without chun
     assert.equal(fs.statSync(cachedPath1).size, payload.length);
 
     // Old 56 MB file should have been pruned under MAX_HIFI_CACHE_MB=50
+    const pruneDeadline = Date.now() + 2000;
+    while (fs.existsSync(oldFile) && Date.now() < pruneDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.equal(fs.existsSync(oldFile), false);
 
     // 2. Subsequent Range request served cleanly from finalized disk file

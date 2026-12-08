@@ -119,3 +119,73 @@ test('fetchWithTimeout round-robins allowlisted hosts across relays and falls ba
         restoreRelayEnv(saved);
     }
 });
+
+test('RELAY_ALLOWED_HOSTS includes NetEase Direct & Kuwo album hosts and falls back safely on 403 Target host not allowed', async () => {
+    for (const host of ['api.vkeys.cn', 'music.163.com', 'music-api.gdstudio.xyz', 'search.kuwo.cn']) {
+        assert.equal(RELAY_ALLOWED_HOSTS.has(host), true, `Expected ${host} in RELAY_ALLOWED_HOSTS`);
+    }
+
+    const saved = snapshotRelayEnv();
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+
+    try {
+        process.env.UPSTREAM_RELAY_URLS = 'https://relay.workers.dev';
+        process.env.UPSTREAM_RELAY_SECRET = 'sec';
+
+        // 1. Outdated relay returns 403 {"error":"Target host not allowed"} -> falls back to direct URL
+        globalThis.fetch = async (url) => {
+            const u = String(url);
+            calls.push(u);
+            if (u === 'https://relay.workers.dev/relay') {
+                return new Response(JSON.stringify({ error: 'Target host not allowed' }), {
+                    status: 403,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ directFallback: u }), { status: 200 });
+        };
+
+        const r1 = await fetchWithTimeout('https://api.vkeys.cn/v2/music/netease?word=test', {}, 3000);
+        assert.equal(r1.status, 200);
+        assert.deepEqual(await r1.json(), { directFallback: 'https://api.vkeys.cn/v2/music/netease?word=test' });
+        assert.deepEqual(calls, ['https://relay.workers.dev/relay', 'https://api.vkeys.cn/v2/music/netease?word=test']);
+
+        // 2. X-Relay-Error: host-not-allowed header also falls back cleanly
+        calls.length = 0;
+        globalThis.fetch = async (url) => {
+            const u = String(url);
+            calls.push(u);
+            if (u === 'https://relay.workers.dev/relay') {
+                return new Response('forbidden host', {
+                    status: 403,
+                    headers: { 'X-Relay-Error': 'host-not-allowed' },
+                });
+            }
+            return new Response(JSON.stringify({ directFallback: u }), { status: 200 });
+        };
+
+        const r2 = await fetchWithTimeout('https://music-api.gdstudio.xyz/api.php?types=url&id=1', {}, 3000);
+        assert.equal(r2.status, 200);
+        assert.deepEqual(await r2.json(), { directFallback: 'https://music-api.gdstudio.xyz/api.php?types=url&id=1' });
+        assert.equal(calls.length, 2);
+
+        // 3. Upstream 403 with different JSON body must NOT fall back and must keep body intact
+        calls.length = 0;
+        globalThis.fetch = async (url) => {
+            calls.push(String(url));
+            return new Response(JSON.stringify({ error: 'Forbidden upstream' }), {
+                status: 403,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        };
+
+        const r3 = await fetchWithTimeout('https://music.163.com/api/song/detail/?ids=[1]', {}, 3000);
+        assert.equal(r3.status, 403);
+        assert.deepEqual(await r3.json(), { error: 'Forbidden upstream' });
+        assert.deepEqual(calls, ['https://relay.workers.dev/relay']);
+    } finally {
+        globalThis.fetch = originalFetch;
+        restoreRelayEnv(saved);
+    }
+});

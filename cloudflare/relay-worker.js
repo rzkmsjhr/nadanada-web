@@ -7,7 +7,11 @@ const ALLOWED_TARGET_HOSTS = new Set([
   'www.youtube.com',
   'tracks.monochrome.st',
   'flac.music.hi.cn',
+  'search.kuwo.cn',
   'kworb.net',
+  'api.vkeys.cn',
+  'music.163.com',
+  'music-api.gdstudio.xyz',
 ]);
 
 const STRIPPED_REQ_HEADERS = new Set([
@@ -63,7 +67,10 @@ export default {
     ) {
       return new Response(JSON.stringify({ error: 'Target host not allowed' }), {
         status: 403,
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Relay-Error': 'host-not-allowed',
+        },
       });
     }
 

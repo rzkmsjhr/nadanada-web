@@ -1384,7 +1384,7 @@ async function probeUpstreamFlacStream(trackId, directUrl = null) {
       try { await res.body?.cancel(); } catch {}
       return { ok: false, isCached: false, transient: false };
     }
-    if (res.status === 429 || res.status >= 500) {
+    if (res.status === 429 || res.status >= 500 || (isMonochrome && (res.status === 401 || res.status === 403))) {
       try { await res.body?.cancel(); } catch {}
       if (isMonochrome) recordMonochromeFailure(res.status === 429);
       return { ok: false, isCached: false, transient: true };
@@ -2642,7 +2642,7 @@ function startProgressiveDownload(trackId, { fromR2 = false } = {}) {
           if (isRangeResume && (res.status === 429 || res.status >= 500) && resumeAttempt < MAX_UPSTREAM_RANGE_RESUMES) {
             continue;
           }
-          if (isMonochrome && (res.status === 429 || res.status >= 500) && !magicChecked) {
+          if (isMonochrome && (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) && !magicChecked) {
             recordMonochromeFailure(res.status === 429);
           }
           const msg = `HTTP ${res.status}`;
