@@ -172,45 +172,69 @@ export function useHifiResolver({
 
     const runTier1 = async () => {
       const currentList = queueRef.current || [];
-      const tier1Indices = [...new Set([currentIndex, activeNext])].filter((idx) => {
-        if (idx < 0 || idx >= currentList.length) return false;
-        const s = currentList[idx];
-        if (idx === currentIndex && s?.stream_url && s._hifiVersion === HIFI_MATCHER_VERSION) {
-          return false;
-        }
-        return needsHifiCheck(s, inFlightRef.current, albumCacheRef.current);
-      });
+      let prioritizedUncachedStream = false;
 
-      const seenIds = new Set();
-      const tier1Songs = [];
-      for (const idx of tier1Indices) {
-        const song = currentList[idx];
-        const sid = String(song.id);
-        if (!seenIds.has(sid)) {
-          seenIds.add(sid);
-          tier1Songs.push(song);
+      if (currentIndex >= 0 && currentIndex < currentList.length) {
+        const curSong = currentList[currentIndex];
+        const curNeedsCheck =
+          !(curSong?.stream_url && curSong._hifiVersion === HIFI_MATCHER_VERSION) &&
+          needsHifiCheck(curSong, inFlightRef.current, albumCacheRef.current);
+        if (curNeedsCheck) {
+          const sid = String(curSong.id);
+          inFlightRef.current.add(sid);
+          let hifi = null;
+          try {
+            hifi = await resolveHifiForTrack(curSong, {
+              mode: 'play',
+              albumCacheMap: albumCacheRef.current,
+            });
+          } catch {
+            hifi = { stream_url: null, _hifiTransient: true };
+          } finally {
+            inFlightRef.current.delete(sid);
+          }
+          patchTrack(curSong, hifi);
+          if (hifi?.stream_url && !hifi?.is_cached) {
+            prioritizedUncachedStream = true;
+          }
         }
       }
 
-      if (tier1Songs.length > 0) {
-        tier1Songs.forEach((song) => inFlightRef.current.add(String(song.id)));
-        const results = await Promise.all(
-          tier1Songs.map(async (song) => {
-            try {
-              const hifi = await resolveHifiForTrack(song, {
-                mode: 'play',
-                albumCacheMap: albumCacheRef.current,
-              });
-              return { song, hifi };
-            } catch {
-              return { song, hifi: { stream_url: null, _hifiTransient: true } };
-            } finally {
-              inFlightRef.current.delete(String(song.id));
-            }
-          })
-        );
-        for (const { song, hifi } of results) {
-          patchTrack(song, hifi);
+      if (prioritizedUncachedStream) {
+        await new Promise((r) => setTimeout(r, 600));
+      }
+
+      const refreshedList = queueRef.current || [];
+      if (
+        isHifiEnabledRef.current &&
+        activeNext >= 0 &&
+        activeNext < refreshedList.length &&
+        activeNext !== currentIndex
+      ) {
+        const nextSong = refreshedList[activeNext];
+        const curId =
+          currentIndex >= 0 && currentIndex < refreshedList.length
+            ? String(refreshedList[currentIndex]?.id || '')
+            : '';
+        if (
+          nextSong &&
+          String(nextSong.id) !== curId &&
+          needsHifiCheck(nextSong, inFlightRef.current, albumCacheRef.current)
+        ) {
+          const sid = String(nextSong.id);
+          inFlightRef.current.add(sid);
+          let hifi = null;
+          try {
+            hifi = await resolveHifiForTrack(nextSong, {
+              mode: 'play',
+              albumCacheMap: albumCacheRef.current,
+            });
+          } catch {
+            hifi = { stream_url: null, _hifiTransient: true };
+          } finally {
+            inFlightRef.current.delete(sid);
+          }
+          patchTrack(nextSong, hifi);
         }
       }
 
@@ -274,8 +298,18 @@ export function useHifiResolver({
     }
 
     let isCancelled = false;
+    const curId = curTrack?.id ? String(curTrack.id) : null;
+    const curBusy = Boolean(
+      curTrack &&
+        ((curId && inFlightRef.current.has(curId)) ||
+          needsHifiCheck(curTrack, inFlightRef.current, albumCacheRef.current))
+    );
+    const startDelayMs = curBusy ? 1200 : 150;
 
     const timer = setTimeout(async () => {
+      const activeCurId = queueRef.current?.[currentIndex]?.id ? String(queueRef.current[currentIndex].id) : null;
+      if (isCancelled || (activeCurId && inFlightRef.current.has(activeCurId))) return;
+
       // 2. Tier 2: Near lookahead (currentIndex + 2, +3) with lightweight byte probe
       const tier2Indices = [currentIndex + 2, currentIndex + 3].filter(
         (idx) =>
@@ -350,7 +384,7 @@ export function useHifiResolver({
         patchTrack(song, hifi);
         await new Promise((r) => setTimeout(r, 650));
       }
-    }, 150);
+    }, startDelayMs);
 
     return () => {
       isCancelled = true;
