@@ -39,7 +39,9 @@ const KUWO_SEARCH_URL = 'https://flac.music.hi.cn/ajax.php?act=search';
 const KUWO_GET_URL = 'https://flac.music.hi.cn/ajax.php?act=getUrl';
 const VKEYS_NETEASE_SEARCH_URL = 'https://api.vkeys.cn/v2/music/netease';
 const NETEASE_SONG_DETAIL_URL = 'https://music.163.com/api/song/detail/';
+const NETEASE_CLOUDSEARCH_URL = 'https://music.163.com/api/cloudsearch/pc';
 const GDSTUDIO_API_URL = 'https://music-api.gdstudio.xyz/api.php';
+const QIJIEYA_METING_API_URL = 'https://api.qijieya.cn/meting/';
 const MIN_VALID_FLAC_BYTES = 250_000;
 
 const HIFI_CACHE_DIR = process.env.HIFI_CACHE_DIR
@@ -152,11 +154,13 @@ setR2BackgroundDeferCheck(
   () => activeCoordinators.size > 0 || Date.now() - lastStreamStartAt < 3500
 );
 
-// Monochrome, Hi.cn, Vkeys & GDStudio outbound pacing and escalating fast-fail circuit breakers
+// Monochrome, Hi.cn, Vkeys, NetEase CloudSearch, GDStudio & Qijieya pacing and circuit breakers
 const MONOCHROME_COOLDOWN_MS = [15_000, 60_000, 120_000];
 const HICN_PLATFORM_COOLDOWN_MS = [60_000, 120_000];
 const GDSTUDIO_COOLDOWN_MS = [15_000, 60_000, 120_000];
+const QIJIEYA_COOLDOWN_MS = [15_000, 60_000, 120_000];
 const VKEYS_COOLDOWN_MS = [30_000, 120_000];
+const NETEASE_CLOUDSEARCH_COOLDOWN_MS = [30_000, 120_000];
 
 const gdstudioPoolState = {
   failCount: 0,
@@ -164,7 +168,18 @@ const gdstudioPoolState = {
   nextRequestSlot: 0,
 };
 
+const qijieyaPoolState = {
+  failCount: 0,
+  cooldownUntil: 0,
+  nextRequestSlot: 0,
+};
+
 const vkeysPoolState = {
+  failCount: 0,
+  cooldownUntil: 0,
+};
+
+const neteaseCloudSearchPoolState = {
   failCount: 0,
   cooldownUntil: 0,
 };
@@ -308,13 +323,65 @@ function recordVkeysFailure() {
   }
 }
 
+async function paceQijieyaRequest() {
+  const minSpacingMs = 350;
+  const now = Date.now();
+  const slot = Math.max(now, qijieyaPoolState.nextRequestSlot);
+  qijieyaPoolState.nextRequestSlot = slot + minSpacingMs;
+  const waitMs = slot - now;
+  if (waitMs > 0) {
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+}
+
+function isQijieyaInCooldown() {
+  return Date.now() < qijieyaPoolState.cooldownUntil;
+}
+
+function recordQijieyaSuccess() {
+  qijieyaPoolState.failCount = 0;
+  qijieyaPoolState.cooldownUntil = 0;
+}
+
+function recordQijieyaFailure() {
+  qijieyaPoolState.failCount += 1;
+  const idx = Math.min(qijieyaPoolState.failCount - 1, QIJIEYA_COOLDOWN_MS.length - 1);
+  qijieyaPoolState.cooldownUntil = Date.now() + QIJIEYA_COOLDOWN_MS[idx];
+}
+
+function isNeteaseCloudSearchInCooldown() {
+  return Date.now() < neteaseCloudSearchPoolState.cooldownUntil;
+}
+
+function recordNeteaseCloudSearchSuccess() {
+  neteaseCloudSearchPoolState.failCount = 0;
+  neteaseCloudSearchPoolState.cooldownUntil = 0;
+}
+
+function recordNeteaseCloudSearchFailure() {
+  neteaseCloudSearchPoolState.failCount += 1;
+  if (neteaseCloudSearchPoolState.failCount >= 2) {
+    const idx = Math.min(
+      neteaseCloudSearchPoolState.failCount - 2,
+      NETEASE_CLOUDSEARCH_COOLDOWN_MS.length - 1
+    );
+    neteaseCloudSearchPoolState.cooldownUntil = Date.now() + NETEASE_CLOUDSEARCH_COOLDOWN_MS[idx];
+  }
+}
+
+function hasHealthyNeteaseDirectUrlProvider() {
+  return !isQijieyaInCooldown() || !isGdStudioInCooldown();
+}
+
 export function getProviderCircuitState() {
   return {
     monochrome: { ...monochromePoolState },
     kuwo: { ...getHiCnPlatformState('kuwo') },
     wyy: { ...getHiCnPlatformState('wyy') },
     gdstudio: { ...gdstudioPoolState },
+    qijieya: { ...qijieyaPoolState },
     vkeys: { ...vkeysPoolState },
+    neteaseSearch: { ...neteaseCloudSearchPoolState },
   };
 }
 
@@ -325,8 +392,13 @@ export function resetProviderCircuitStateForTest() {
   gdstudioPoolState.failCount = 0;
   gdstudioPoolState.cooldownUntil = 0;
   gdstudioPoolState.nextRequestSlot = 0;
+  qijieyaPoolState.failCount = 0;
+  qijieyaPoolState.cooldownUntil = 0;
+  qijieyaPoolState.nextRequestSlot = 0;
   vkeysPoolState.failCount = 0;
   vkeysPoolState.cooldownUntil = 0;
+  neteaseCloudSearchPoolState.failCount = 0;
+  neteaseCloudSearchPoolState.cooldownUntil = 0;
   for (const st of Object.values(hiCnPlatformState)) {
     st.failCount = 0;
     st.cooldownUntil = 0;
@@ -1162,6 +1234,88 @@ export function validateGdStudioFlacResponse(data, expectedDurSecs = 0) {
   return { ok: true, url, br, size, reason: null };
 }
 
+/**
+ * Validate a Qijieya Meting redirect target URL for lossless FLAC playback.
+ */
+export function validateQijieyaFlacRedirect(locationUrl = '') {
+  const url = String(locationUrl || '').trim();
+  if (!url) {
+    return { ok: false, url: null, reason: 'Empty redirect Location from Qijieya' };
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    return { ok: false, url: null, reason: 'Non-HTTP redirect Location from Qijieya' };
+  }
+  let hostname = '';
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    return { ok: false, url: null, reason: 'Malformed redirect URL from Qijieya' };
+  }
+  if (hostname.includes('qijieya.cn')) {
+    return { ok: false, url: null, reason: 'Self-redirect loop to qijieya.cn' };
+  }
+  if (!isValidKuwoFlacUrl(url)) {
+    return { ok: false, url: null, reason: 'Lossy or blocked URL from Qijieya' };
+  }
+  const pathPart = url.toLowerCase().split('?')[0];
+  if (!pathPart.endsWith('.flac')) {
+    return { ok: false, url: null, reason: 'Qijieya returned non-FLAC file extension' };
+  }
+  return { ok: true, url, reason: null };
+}
+
+async function getQijieyaFlacUrl(songId) {
+  if (isQijieyaInCooldown()) {
+    return { ok: false, url: null, transient: true, reason: 'Qijieya in cooldown', skippedByBreaker: true };
+  }
+  try {
+    await paceQijieyaRequest();
+    const res = await fetchWithTimeout(
+      `${QIJIEYA_METING_API_URL}?server=netease&type=url&id=${encodeURIComponent(songId)}&br=2000`,
+      { headers: { 'User-Agent': CHROME_130_UA }, redirect: 'manual' },
+      5500
+    );
+    const loc = String(res.headers.get('location') || '').trim();
+    try { await res.body?.cancel?.(); } catch {}
+
+    if (res.status === 301 || res.status === 302 || res.status === 307 || res.status === 308) {
+      recordQijieyaSuccess();
+      const validated = validateQijieyaFlacRedirect(loc);
+      if (!validated.ok) {
+        return { ok: false, url: null, transient: false, reason: validated.reason, skippedByBreaker: false };
+      }
+      return { ok: true, url: validated.url, transient: false, reason: null, skippedByBreaker: false };
+    }
+    if (res.status === 200) {
+      recordQijieyaSuccess();
+      return {
+        ok: false,
+        url: null,
+        transient: false,
+        reason: 'Qijieya returned no redirect URL',
+        skippedByBreaker: false,
+      };
+    }
+    recordQijieyaFailure();
+    return {
+      ok: false,
+      url: null,
+      transient: true,
+      reason: `Qijieya HTTP ${res.status}`,
+      skippedByBreaker: isQijieyaInCooldown(),
+    };
+  } catch (err) {
+    recordQijieyaFailure();
+    return {
+      ok: false,
+      url: null,
+      transient: true,
+      reason: err?.message || 'Qijieya network error',
+      skippedByBreaker: isQijieyaInCooldown(),
+    };
+  }
+}
+
 async function searchVkeysNetease(query, limit = 10) {
   if (isVkeysInCooldown()) {
     return { ok: false, list: [], skippedByBreaker: true };
@@ -1201,6 +1355,56 @@ async function searchVkeysNetease(query, limit = 10) {
     return { ok: false, list: [], skippedByBreaker: false };
   } catch {
     recordVkeysFailure();
+    return { ok: false, list: [], skippedByBreaker: false };
+  }
+}
+
+async function searchNeteaseCloudSearch(query, limit = 10) {
+  if (isNeteaseCloudSearchInCooldown()) {
+    return { ok: false, list: [], skippedByBreaker: true };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${NETEASE_CLOUDSEARCH_URL}?s=${encodeURIComponent(query)}&type=1&limit=${limit}&offset=0`,
+      {
+        headers: {
+          'User-Agent': CHROME_130_UA,
+          Accept: 'application/json',
+          Referer: 'https://music.163.com/',
+        },
+      },
+      4000
+    );
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      recordNeteaseCloudSearchFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    const rawText = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      recordNeteaseCloudSearchFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    if (!data?.result || (data.code !== undefined && data.code !== 200)) {
+      recordNeteaseCloudSearchFailure();
+      return { ok: false, list: [], skippedByBreaker: false };
+    }
+    recordNeteaseCloudSearchSuccess();
+    const list = (Array.isArray(data.result.songs) ? data.result.songs : [])
+      .map((s) => ({
+        id: String(s?.id ?? '').trim(),
+        name: String(s?.name || '').trim(),
+        artist: (s?.ar || []).map((a) => String(a?.name || '').trim()).filter(Boolean).join(', '),
+        album_name: String(s?.al?.name || '').trim(),
+        duration: s?.dt ? Math.round(Number(s.dt) / 1000) : 0,
+      }))
+      .filter((x) => x.id && x.name);
+    return { ok: true, list, skippedByBreaker: false };
+  } catch {
+    recordNeteaseCloudSearchFailure();
     return { ok: false, list: [], skippedByBreaker: false };
   }
 }
@@ -2070,9 +2274,10 @@ export async function resolveHifiTrack({
       }
     }
 
-    // 2b. Fallback Provider A: NetEase Direct (vkeys/gdstudio search + 163.com detail hydration + gdstudio FLAC URL)
+    // 2b. Fallback Provider A: NetEase Direct (vkeys/163-cloudsearch/gdstudio search + qijieya/gdstudio FLAC URL)
+    let qijieyaDegraded = isQijieyaInCooldown();
     let gdstudioDegraded = isGdStudioInCooldown();
-    if (!isGdStudioInCooldown()) {
+    if (hasHealthyNeteaseDirectUrlProvider()) {
       const neQueries = [];
       const pushNe = (q) => {
         const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
@@ -2089,7 +2294,7 @@ export async function resolveHifiTrack({
       const evaluateNeteaseDirect = async () => {
         const missingDetailIds = [];
         for (const item of neRawList) {
-          if (!neDetailCache.has(item.id) && !item._neDetailFetched) {
+          if (!(item.duration > 0) && !neDetailCache.has(item.id) && !item._neDetailFetched) {
             missingDetailIds.push(item.id);
           }
         }
@@ -2107,7 +2312,7 @@ export async function resolveHifiTrack({
           const name = det?.name || item.name || '';
           const artist = det?.artist || item.artist || '';
           const album_name = det?.album || item.album_name || '';
-          const duration = det?.duration || 0;
+          const duration = det?.duration || item.duration || 0;
           return {
             id: item.id,
             name,
@@ -2174,8 +2379,18 @@ export async function resolveHifiTrack({
       const runNeteaseSearchQuery = async (q) => {
         let searchRes = await searchVkeysNetease(q, 10);
         if (!searchRes.ok || searchRes.list.length === 0) {
+          const csRes = await searchNeteaseCloudSearch(q, 10);
+          if (csRes.ok && csRes.list.length > 0) {
+            searchRes = csRes;
+          } else if (!searchRes.ok && csRes.ok) {
+            searchRes = csRes;
+          }
+        }
+        if (!searchRes.ok || searchRes.list.length === 0) {
           const gdSearchRes = await searchGdStudioNetease(q, 10);
-          if (gdSearchRes.ok) {
+          if (gdSearchRes.ok && gdSearchRes.list.length > 0) {
+            searchRes = gdSearchRes;
+          } else if (!searchRes.ok && gdSearchRes.ok) {
             searchRes = gdSearchRes;
           } else if (isGdStudioInCooldown()) {
             gdstudioDegraded = true;
@@ -2200,7 +2415,7 @@ export async function resolveHifiTrack({
         if (await runNeteaseSearchQuery(neQueries[0])) {
           neEval = await evaluateNeteaseDirect();
         }
-        if (neEval.bestScore < earlyExitThreshold && neQueries.length > 1 && !isGdStudioInCooldown()) {
+        if (neEval.bestScore < earlyExitThreshold && neQueries.length > 1 && hasHealthyNeteaseDirectUrlProvider()) {
           if (await runNeteaseSearchQuery(neQueries[1])) {
             neEval = await evaluateNeteaseDirect();
           }
@@ -2226,21 +2441,34 @@ export async function resolveHifiTrack({
             if (verified) return cacheMatchResult(verified);
             continue;
           }
-          if (isGdStudioInCooldown()) {
-            gdstudioDegraded = true;
+          if (!hasHealthyNeteaseDirectUrlProvider()) {
+            qijieyaDegraded = isQijieyaInCooldown();
+            gdstudioDegraded = isGdStudioInCooldown();
             break;
           }
-          const urlRes = await getGdStudioFlacUrl(cand.rawId, cand.duration || targetDur);
-          if (!urlRes.ok) {
-            if (urlRes.transient) hadTransientError = true;
-            if (isGdStudioInCooldown()) {
-              gdstudioDegraded = true;
-              break;
+          if (!isQijieyaInCooldown()) {
+            const qjRes = await getQijieyaFlacUrl(cand.rawId);
+            if (qjRes.ok) {
+              const verified = await tryVerifyCandidate(cand, qjRes.url, 'wyy', score);
+              if (verified) return cacheMatchResult(verified);
+            } else if (qjRes.transient) {
+              hadTransientError = true;
+              if (isQijieyaInCooldown()) qijieyaDegraded = true;
             }
-            continue;
           }
-          const verified = await tryVerifyCandidate(cand, urlRes.url, 'wyy', score);
-          if (verified) return cacheMatchResult(verified);
+          if (!isGdStudioInCooldown()) {
+            const gdRes = await getGdStudioFlacUrl(cand.rawId, cand.duration || targetDur);
+            if (gdRes.ok) {
+              const verified = await tryVerifyCandidate(cand, gdRes.url, 'wyy', score);
+              if (verified) return cacheMatchResult(verified);
+            } else if (gdRes.transient) {
+              hadTransientError = true;
+              if (isGdStudioInCooldown()) gdstudioDegraded = true;
+            }
+          }
+          if (!hasHealthyNeteaseDirectUrlProvider()) {
+            break;
+          }
         }
       }
     }
@@ -2386,9 +2614,11 @@ export async function resolveHifiTrack({
       const isDegraded = Boolean(
         kuwoDegraded ||
           wyyDegraded ||
+          qijieyaDegraded ||
           gdstudioDegraded ||
           !isHiCnUsable('kuwo') ||
           !isHiCnUsable('wyy') ||
+          isQijieyaInCooldown() ||
           isGdStudioInCooldown() ||
           (isMonochromeEnabled() && (monoDegraded || isMonochromeInCooldown()))
       );

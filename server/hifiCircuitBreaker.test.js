@@ -135,8 +135,14 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
     if (u.startsWith('https://api.vkeys.cn/')) {
       return origFetch(`http://127.0.0.1:${port}/vkeys/`, opts);
     }
-    if (u.startsWith('https://music-api.gdstudio.xyz/')) {
+    if (u.startsWith('https://music-api.gdstudio.xyz/') || u.startsWith('https://api.qijieya.cn/')) {
       return origFetch(`http://127.0.0.1:${port}/gdstudio/`, opts);
+    }
+    if (u.startsWith('https://music.163.com/api/cloudsearch/pc')) {
+      return new Response(JSON.stringify({ code: 200, result: { songs: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     return origFetch(url, opts);
   };
@@ -388,8 +394,14 @@ test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and 
     if (u.startsWith('https://api.vkeys.cn/')) {
       return origFetch(`http://127.0.0.1:${port}/vkeys/`, opts);
     }
-    if (u.startsWith('https://music-api.gdstudio.xyz/')) {
+    if (u.startsWith('https://music-api.gdstudio.xyz/') || u.startsWith('https://api.qijieya.cn/')) {
       return origFetch(`http://127.0.0.1:${port}/gdstudio/`, opts);
+    }
+    if (u.startsWith('https://music.163.com/api/cloudsearch/pc')) {
+      return new Response(JSON.stringify({ code: 200, result: { songs: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     return origFetch(url, opts);
   };
@@ -629,6 +641,15 @@ test('NetEase Direct fallback (vkeys + 163.com detail + gdstudio FLAC) resolves 
       const parsed = new URL(u);
       return origFetch(`http://127.0.0.1:${port}/netease/detail${parsed.search}`, opts);
     }
+    if (u.startsWith('https://music.163.com/api/cloudsearch/pc')) {
+      return new Response(JSON.stringify({ code: 200, result: { songs: [] } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://api.qijieya.cn/')) {
+      return new Response('down', { status: 503 });
+    }
     if (u.startsWith('https://music-api.gdstudio.xyz/')) {
       const parsed = new URL(u);
       return origFetch(`http://127.0.0.1:${port}/gdstudio${parsed.search}`, opts);
@@ -782,7 +803,12 @@ test('Monochrome 401 SESSION_REQUIRED fast-fails on first track attempt and trip
     if (u.startsWith('https://flac.music.hi.cn/')) {
       return origFetch(`http://127.0.0.1:${port}/hicn`, opts);
     }
-    if (u.startsWith('https://api.vkeys.cn/') || u.startsWith('https://music-api.gdstudio.xyz/')) {
+    if (
+      u.startsWith('https://api.vkeys.cn/') ||
+      u.startsWith('https://music-api.gdstudio.xyz/') ||
+      u.startsWith('https://api.qijieya.cn/') ||
+      u.startsWith('https://music.163.com/')
+    ) {
       return new Response('down', { status: 503 });
     }
     if (u.startsWith('https://tracks.monochrome.st/')) {
@@ -886,7 +912,12 @@ test('Monochrome is disabled by default for search/resolve while already-cached 
     if (u.startsWith('https://flac.music.hi.cn/')) {
       return origFetch(`http://127.0.0.1:${port}/hicn`, opts);
     }
-    if (u.startsWith('https://api.vkeys.cn/') || u.startsWith('https://music-api.gdstudio.xyz/')) {
+    if (
+      u.startsWith('https://api.vkeys.cn/') ||
+      u.startsWith('https://music-api.gdstudio.xyz/') ||
+      u.startsWith('https://api.qijieya.cn/') ||
+      u.startsWith('https://music.163.com/')
+    ) {
       return new Response('down', { status: 503 });
     }
     if (u.startsWith('https://tracks.monochrome.st/')) {
@@ -956,6 +987,183 @@ test('Monochrome is disabled by default for search/resolve while already-cached 
       appServer ? new Promise((r) => appServer.close(r)) : Promise.resolve(),
       new Promise((r) => mockUpstream.close(r)),
     ]);
+    if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
+    else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
+    else process.env.ENABLE_MONOCHROME = prevEnableMono;
+    try {
+      fs.rmSync(tmpCacheDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test('NetEase Direct resolves lossless FLAC via Qijieya Meting and 163 CloudSearch when Hi.cn, Vkeys, and GDStudio are degraded', async () => {
+  const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const prevEnableMono = process.env.ENABLE_MONOCHROME;
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-qijieya-'));
+  process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  delete process.env.ENABLE_MONOCHROME;
+
+  let cloudSearchCalls = 0;
+  let detailCalls = 0;
+  let qijieyaCalls = 0;
+  let qijieyaReturn429 = false;
+
+  const flacPayload = Buffer.alloc(320 * 1024, 0x61);
+  Buffer.from('fLaC\x00\x00\x00\x22\x10\x00\x10\x00\x00\x00\x00\x00').copy(flacPayload, 0);
+
+  const mockServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+
+    if (reqUrl.pathname === '/cloudsearch') {
+      cloudSearchCalls += 1;
+      const word = reqUrl.searchParams.get('s') || '';
+      const isSecond = word.includes('Second Song');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          code: 200,
+          result: {
+            songs: [
+              {
+                id: isSecond ? 999888777 : 2048710387,
+                name: isSecond ? 'Second Song' : 'Tip Toe',
+                ar: [{ name: isSecond ? 'Outage Band' : 'HYBS' }],
+                al: { name: isSecond ? 'Outage LP' : 'Tip Toe' },
+                dt: isSecond ? 210000 : 225000,
+              },
+            ],
+          },
+        })
+      );
+      return;
+    }
+
+    if (reqUrl.pathname === '/detail') {
+      detailCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ songs: [] }));
+      return;
+    }
+
+    if (reqUrl.pathname === '/qijieya') {
+      qijieyaCalls += 1;
+      if (qijieyaReturn429) {
+        res.writeHead(429, { 'Content-Type': 'text/plain' });
+        res.end('Too Many Requests');
+        return;
+      }
+      res.writeHead(302, {
+        Location: `http://127.0.0.1:${mockServer.address().port}/cdn/2048710387.flac?auth=ok`,
+      });
+      res.end();
+      return;
+    }
+
+    if (reqUrl.pathname === '/cdn/2048710387.flac') {
+      res.writeHead(200, {
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': String(flacPayload.length),
+      });
+      res.end(flacPayload);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockServer.listen(0, '127.0.0.1', r));
+  const port = mockServer.address().port;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('https://flac.music.hi.cn/')) {
+      return new Response(JSON.stringify({ code: -1, msg: 'fail', data: null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.startsWith('https://api.vkeys.cn/')) {
+      return new Response('vkeys down', { status: 503 });
+    }
+    if (u.startsWith('https://music-api.gdstudio.xyz/')) {
+      return new Response('Too Many Requests', { status: 429 });
+    }
+    if (u.startsWith('https://music.163.com/api/cloudsearch/pc')) {
+      const parsed = new URL(u);
+      return origFetch(`http://127.0.0.1:${port}/cloudsearch${parsed.search}`, opts);
+    }
+    if (u.startsWith('https://music.163.com/api/song/detail/')) {
+      return origFetch(`http://127.0.0.1:${port}/detail`, opts);
+    }
+    if (u.startsWith('https://api.qijieya.cn/meting/')) {
+      const parsed = new URL(u);
+      return origFetch(`http://127.0.0.1:${port}/qijieya${parsed.search}`, opts);
+    }
+    return origFetch(url, opts);
+  };
+
+  try {
+    const {
+      resolveHifiTrack,
+      validateQijieyaFlacRedirect,
+      getProviderCircuitState,
+      resetProviderCircuitStateForTest,
+    } = await import(`./hifi.js?qijieya=${Date.now()}`);
+    resetProviderCircuitStateForTest();
+
+    assert.equal(
+      validateQijieyaFlacRedirect('https://m801.music.126.net/a/b/track.flac?k=1').ok,
+      true
+    );
+    assert.equal(
+      validateQijieyaFlacRedirect('https://m801.music.126.net/a/b/track.mp3').ok,
+      false
+    );
+    assert.equal(
+      validateQijieyaFlacRedirect('https://example.com/lx/resource/fake.flac').ok,
+      false
+    );
+    assert.equal(validateQijieyaFlacRedirect('').ok, false);
+    assert.equal(validateQijieyaFlacRedirect('ftp://m801.music.126.net/track.flac').ok, false);
+    assert.equal(
+      validateQijieyaFlacRedirect('https://api.qijieya.cn/meting/loop.flac').ok,
+      false
+    );
+
+    const rOk = await resolveHifiTrack({
+      songId: 'qj_ok_1',
+      title: 'Tip Toe',
+      channel: 'HYBS',
+      duration: '3:45',
+      album: 'Tip Toe',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(rOk.matched, true);
+    assert.equal(rOk.hifi_id, 'wyy_2048710387');
+    assert.equal(rOk.source, 'wyy');
+    assert.equal(cloudSearchCalls, 1);
+    assert.equal(detailCalls, 0, 'CloudSearch duration should skip redundant song/detail call');
+    assert.equal(qijieyaCalls, 1);
+
+    qijieyaReturn429 = true;
+    const rFail = await resolveHifiTrack({
+      songId: 'qj_fail_1',
+      title: 'Second Song',
+      channel: 'Outage Band',
+      duration: '3:30',
+      album: 'Outage LP',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(rFail.matched, false);
+    assert.ok(getProviderCircuitState().qijieya.cooldownUntil > Date.now(), 'Expected Qijieya breaker open');
+  } finally {
+    globalThis.fetch = origFetch;
+    await new Promise((r) => mockServer.close(r));
     if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
     else process.env.HIFI_CACHE_DIR = prevCacheDir;
     if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
