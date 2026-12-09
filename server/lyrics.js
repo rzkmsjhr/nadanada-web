@@ -1,5 +1,6 @@
 import { LRCLIB_UA, YTM_UA, fetchWithTimeout } from './http.js';
 import { detachString } from './runtimeLimits.js';
+import { inspectSyncedLyricsQuality, pickBestLrclibCandidate } from '../src/utils/lyricsMatcher.js';
 
 const lyricsCache = new Map();
 const lyricsInFlight = new Map();
@@ -226,13 +227,27 @@ function scoreCandidate(item, candidateTitles, candidateArtists, targetDuration)
   return { ok: true, durDiff, score };
 }
 
-async function fetchLrclib(cleanTitle, cleanArtist, targetDuration) {
+function formatLrclibMatch(item) {
+  return {
+    success: true,
+    synced_lyrics: item.syncedLyrics ? String(item.syncedLyrics).trim() || null : null,
+    plain_lyrics: item.plainLyrics ? String(item.plainLyrics).trim() || null : null,
+    source: 'LRCLIB',
+    instrumental: Boolean(item.instrumental),
+    error: null,
+  };
+}
+
+async function fetchLrclib(cleanTitle, cleanArtist, targetDuration, targetAlbum = '') {
   const { exactPairs, candidateTitles, candidateArtists, searchQueries } = extractCandidates(
     cleanTitle,
     cleanArtist
   );
+  const effTitle = exactPairs[0]?.[0] || cleanTitle;
+  const effArtist = exactPairs[0]?.[1] || cleanArtist;
+  const collectedCandidates = [];
 
-  // Stage 1: Exact GET
+  // Stage 1: Exact GET (collect candidate; only short-circuit if duration matches cleanly and quality isn't suspect)
   for (const [track, artist] of exactPairs) {
     try {
       let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(track)}&artist_name=${encodeURIComponent(artist)}`;
@@ -244,35 +259,25 @@ async function fetchLrclib(cleanTitle, cleanArtist, targetDuration) {
         try { await res.body?.cancel?.(); } catch {}
       } else {
         const item = await res.json();
-        if (item?.syncedLyrics?.trim()) {
-          return {
-            success: true,
-            synced_lyrics: item.syncedLyrics,
-            plain_lyrics: item.plainLyrics || null,
-            source: 'LRCLIB',
-            instrumental: Boolean(item.instrumental),
-            error: null,
-          };
-        }
-        if (item?.instrumental) {
-          return {
-            success: true,
-            synced_lyrics: null,
-            plain_lyrics: null,
-            source: 'LRCLIB',
-            instrumental: true,
-            error: null,
-          };
+        if (item && (item.syncedLyrics?.trim() || item.plainLyrics?.trim() || item.instrumental)) {
+          collectedCandidates.push(item);
+          const durOk =
+            !targetDuration || !item.duration || Math.abs(Number(item.duration) - targetDuration) <= 4;
+          if (item.syncedLyrics?.trim() && durOk) {
+            const q = inspectSyncedLyricsQuality(item.syncedLyrics, {
+              title: effTitle,
+              artist: effArtist,
+            });
+            if (!q.isSuspect) {
+              return formatLrclibMatch(item);
+            }
+          }
         }
       }
     } catch {}
   }
 
-  // Stage 2: Targeted Search
-  let bestItem = null;
-  let bestScore = -10000;
-  let bestDurDiff = 9999;
-
+  // Stage 2: Targeted Search across full result set with timestamp consensus & quality ranking
   for (const q of searchQueries.slice(0, 4)) {
     try {
       const res = await fetchWithTimeout(
@@ -288,22 +293,22 @@ async function fetchLrclib(cleanTitle, cleanArtist, targetDuration) {
       if (!Array.isArray(items)) continue;
       for (const item of items) {
         const sc = scoreCandidate(item, candidateTitles, candidateArtists, targetDuration);
-        if (!sc.ok) continue;
-        if (item.syncedLyrics?.trim() && sc.durDiff <= 2.5 && sc.score > 2000) {
-          return {
-            success: true,
-            synced_lyrics: item.syncedLyrics,
-            plain_lyrics: item.plainLyrics || null,
-            source: 'LRCLIB',
-            instrumental: Boolean(item.instrumental),
-            error: null,
-          };
-        }
-        if (sc.score > bestScore) {
-          bestScore = sc.score;
-          bestDurDiff = sc.durDiff;
-          bestItem = item;
-        }
+        if (sc.ok) collectedCandidates.push(item);
+      }
+      const best = pickBestLrclibCandidate(collectedCandidates, {
+        targetTitle: effTitle,
+        targetArtist: effArtist,
+        targetDuration,
+        targetAlbum,
+      });
+      const syncedCount = collectedCandidates.filter((c) => c?.syncedLyrics?.trim()).length;
+      if (
+        best?.item?.syncedLyrics?.trim() &&
+        best.durDiff <= 2.5 &&
+        !best.quality?.isSuspect &&
+        (syncedCount >= 2 || best.score >= 2200)
+      ) {
+        return formatLrclibMatch(best.item);
       }
     } catch {}
   }
@@ -323,41 +328,37 @@ async function fetchLrclib(cleanTitle, cleanArtist, targetDuration) {
         }
         const items = await res.json();
         if (!Array.isArray(items)) continue;
-        const matched = items
-          .filter((it) => {
-            if (!it.syncedLyrics?.trim() || !it.duration) return false;
-            const [m, ex] = isTitleMatch(ct, it.trackName || '');
-            return m && ex && Math.abs(it.duration - targetDuration) <= 2.0;
-          })
-          .sort((a, b) => Math.abs(a.duration - targetDuration) - Math.abs(b.duration - targetDuration))[0];
-        if (matched) {
-          return {
-            success: true,
-            synced_lyrics: matched.syncedLyrics,
-            plain_lyrics: matched.plainLyrics || null,
-            source: 'LRCLIB',
-            instrumental: false,
-            error: null,
-          };
+        const matched = items.filter((it) => {
+          if (!it.syncedLyrics?.trim() || !it.duration) return false;
+          const [m, ex] = isTitleMatch(ct, it.trackName || '');
+          return m && ex && Math.abs(it.duration - targetDuration) <= 4.0;
+        });
+        collectedCandidates.push(...matched);
+        const bestTitleOnly = pickBestLrclibCandidate(collectedCandidates, {
+          targetTitle: ct,
+          targetArtist: '',
+          targetDuration,
+          targetAlbum,
+        });
+        if (bestTitleOnly?.item?.syncedLyrics?.trim() && bestTitleOnly.durDiff <= 2.0 && !bestTitleOnly.quality?.isSuspect) {
+          return formatLrclibMatch(bestTitleOnly.item);
         }
       } catch {}
     }
   }
 
-  // Stage 4: Best-scored fallback
+  // Stage 4: Best-scored consensus fallback (includes suspect/plain/instrumental only if no cleaner option exists)
+  const fallbackBest = pickBestLrclibCandidate(collectedCandidates, {
+    targetTitle: effTitle,
+    targetArtist: effArtist,
+    targetDuration,
+    targetAlbum,
+  });
   if (
-    bestItem &&
-    (!targetDuration || bestDurDiff <= 5.0) &&
-    ((bestItem.syncedLyrics?.trim() && bestScore > 1500) || (bestItem.instrumental && bestScore > 500))
+    fallbackBest?.item &&
+    (fallbackBest.item.syncedLyrics?.trim() || fallbackBest.item.instrumental)
   ) {
-    return {
-      success: true,
-      synced_lyrics: bestItem.syncedLyrics || null,
-      plain_lyrics: bestItem.plainLyrics || null,
-      source: 'LRCLIB',
-      instrumental: Boolean(bestItem.instrumental),
-      error: null,
-    };
+    return formatLrclibMatch(fallbackBest.item);
   }
 
   return null;
@@ -429,11 +430,12 @@ async function fetchYouTubeCaptions(videoId) {
   }
 }
 
-export async function getLyrics(title = '', artist = '', duration = null, videoId = null) {
+export async function getLyrics(title = '', artist = '', duration = null, videoId = null, album = null) {
   const cleanTitle = sanitizeTitle(title);
   const cleanArtist = sanitizeArtist(artist);
   const durNum = duration ? Number(duration) : null;
-  const cacheKey = videoId || `${cleanTitle}:::${cleanArtist}`;
+  const cleanAlbum = String(album || '').trim();
+  const cacheKey = videoId || `${cleanTitle}:::${cleanArtist}:::${Math.round(durNum || 0)}:::${cleanAlbum}`;
 
   const cached = lyricsCache.get(cacheKey);
   if (cached) {
@@ -450,7 +452,7 @@ export async function getLyrics(title = '', artist = '', duration = null, videoI
   }
 
   const job = (async () => {
-    let res = await fetchLrclib(cleanTitle, cleanArtist, durNum);
+    let res = await fetchLrclib(cleanTitle, cleanArtist, durNum, cleanAlbum);
     if (!res && videoId) {
       res = await fetchYouTubeCaptions(videoId);
     }

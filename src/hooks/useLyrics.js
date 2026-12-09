@@ -46,7 +46,8 @@ export function useLyrics(currentSong) {
         target.title || '',
         target.channel || target.artist || '',
         durationSec || null,
-        /^[a-zA-Z0-9_-]{11}$/.test(String(target.id)) ? target.id : null
+        /^[a-zA-Z0-9_-]{11}$/.test(String(target.id)) ? target.id : null,
+        target.album || null
       );
       if (activeSongIdRef.current !== target.id) return;
 

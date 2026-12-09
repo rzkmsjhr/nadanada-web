@@ -1,3 +1,5 @@
+import { inspectSyncedLyricsQuality, pickBestLrclibCandidate } from './lyricsMatcher.js';
+
 const CLEAN_BRACKET_RE =
   /[\(\[\{（【](?:official(?:\s+(?:music|lyric|audio))?\s*(?:video|audio|mv)?|music\s*video|lyric\s*video|lyrics?|audio|hd|hq|4k|1080p|720p|mv|m\/v|topic|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live(?:\s+at\s+[^\)\]\}]+)?|acoustic(?:\s+version)?|feat\.?\s+[^\)\]\}]*)[\)\]\}）】]/gi;
 const CLEAN_TRAILING_RE =
@@ -59,7 +61,8 @@ export async function fetchClientLrclib(
   title = '',
   artist = '',
   duration = null,
-  fetchImpl = globalThis.fetch
+  fetchImpl = globalThis.fetch,
+  album = null
 ) {
   if (typeof fetchImpl !== 'function') return null;
   const cleanTitle = cleanLrclibTitle(title);
@@ -80,8 +83,16 @@ export async function fetchClientLrclib(
       3500
     );
     const exactPayload = toLyricsPayload(exact);
-    if (exactPayload && exactPayload.synced_lyrics) {
-      return exactPayload;
+    const exactDurOk =
+      !durNum || !exact?.duration || Math.abs(Number(exact.duration) - durNum) <= 4;
+    if (exactPayload && exactPayload.synced_lyrics && exactDurOk) {
+      const q = inspectSyncedLyricsQuality(exact.syncedLyrics, {
+        title: cleanTitle,
+        artist: cleanArtist,
+      });
+      if (!q.isSuspect) {
+        return exactPayload;
+      }
     }
 
     const searchParams = new URLSearchParams({
@@ -93,18 +104,21 @@ export async function fetchClientLrclib(
       fetchImpl,
       3500
     );
-    if (Array.isArray(list) && list.length > 0) {
-      const withinDur = durNum
-        ? list.filter((c) => !c.duration || Math.abs(Number(c.duration) - durNum) <= 10)
-        : list;
-      const pool = withinDur.length > 0 ? withinDur : list;
-      const synced = pool.find((c) => c?.syncedLyrics && String(c.syncedLyrics).trim());
-      if (synced) return toLyricsPayload(synced);
-      const plain = pool.find((c) => c?.plainLyrics && String(c.plainLyrics).trim());
-      if (plain) return exactPayload || toLyricsPayload(plain);
+    const pool = [exact, ...(Array.isArray(list) ? list : [])].filter(Boolean);
+    const picked = pickBestLrclibCandidate(pool, {
+      targetTitle: cleanTitle,
+      targetArtist: cleanArtist,
+      targetDuration: durNum,
+      targetAlbum: album || '',
+    });
+    if (picked?.item) {
+      const pickedPayload = toLyricsPayload(picked.item);
+      if (pickedPayload) return pickedPayload;
     }
 
-    if (exactPayload) return exactPayload;
+    if (exactPayload && !exactPayload.synced_lyrics && exactDurOk) {
+      return exactPayload;
+    }
   }
 
   return null;

@@ -290,7 +290,8 @@ app.get('/api/lyrics', async (req, res) => {
     const artist = String(req.query.artist || '').trim();
     const duration = req.query.duration ? Number(req.query.duration) : null;
     const videoId = req.query.videoId ? String(req.query.videoId).trim() : null;
-    const lyrics = await getLyrics(title, artist, duration, videoId);
+    const album = req.query.album ? String(req.query.album).trim() : null;
+    const lyrics = await getLyrics(title, artist, duration, videoId, album);
     if (lyrics?.success) {
       res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=3600, stale-while-revalidate=600');
     } else {

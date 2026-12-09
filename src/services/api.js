@@ -51,9 +51,9 @@ export const api = {
   getArtistTopSongs: (playlistId) =>
     fetchJson(`/api/artist-top-songs?playlistId=${encodeURIComponent(playlistId)}`),
 
-  getLyrics: async (title, artist = '', duration = null, videoId = null) => {
+  getLyrics: async (title, artist = '', duration = null, videoId = null, album = null) => {
     if (typeof window !== 'undefined') {
-      const direct = await fetchClientLrclib(title, artist, duration).catch(() => null);
+      const direct = await fetchClientLrclib(title, artist, duration, globalThis.fetch, album).catch(() => null);
       if (direct?.success) return direct;
     }
     const params = new URLSearchParams({
@@ -62,6 +62,7 @@ export const api = {
     });
     if (duration) params.set('duration', String(duration));
     if (videoId) params.set('videoId', String(videoId));
+    if (album) params.set('album', String(album));
     return fetchJson(`/api/lyrics?${params.toString()}`);
   },
 
