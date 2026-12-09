@@ -485,9 +485,16 @@ export function useWebPlayer({
       } else {
         const newYt = ytRefs[newDeck]?.current;
         try {
+          if (!isMutedRef.current) {
+            newYt?.unMute?.();
+            applyDeckVolume(newDeck, masterVolRef.current);
+          }
           const ytTime = newYt?.getCurrentTime?.();
           const ytDur = newYt?.getDuration?.();
           const ytState = newYt?.getPlayerState?.();
+          if (ytState !== 1 && ytState !== 3 && isPlayingRef.current) {
+            newYt?.playVideo?.();
+          }
           if (Number.isFinite(ytTime) && ytTime > 0) syncedTime = ytTime;
           if (Number.isFinite(ytDur) && ytDur > 0) syncedDur = ytDur;
           if (ytState === 1) setIsBuffering(false);
@@ -1211,23 +1218,25 @@ export function useWebPlayer({
         const expectedYtId = s.youtube_id || s.id;
         let ytState = -1;
         let loadedYtId = '';
+        let ytMatched = false;
+        dur = parseDurationToSecs(s.duration);
         if (yt) {
           try {
             loadedYtId = yt.getVideoData?.()?.video_id || '';
-            if (!doesYouTubePlayerMatchTrack(loadedYtId, expectedYtId)) {
-              return;
+            ytMatched = doesYouTubePlayerMatchTrack(loadedYtId, expectedYtId);
+            if (ytMatched) {
+              ytState = yt.getPlayerState?.() ?? -1;
+              if (ytState === 0) {
+                handleTrackEndRef.current?.(d);
+                return;
+              }
+              time = yt.getCurrentTime?.() || 0;
+              dur = yt.getDuration?.() || dur;
             }
-            ytState = yt.getPlayerState?.();
-            if (ytState === 0) {
-              handleTrackEndRef.current?.(d);
-              return;
-            }
-            time = yt.getCurrentTime?.() || 0;
-            dur = yt.getDuration?.() || parseDurationToSecs(s.duration);
           } catch {}
         }
         if (isRecoveringRef.current) {
-          if (time > 0.25 && (!s._seekOnLoad || Math.abs(time - s._seekOnLoad) <= 4)) {
+          if (ytMatched && time > 0.25 && (!s._seekOnLoad || Math.abs(time - s._seekOnLoad) <= 4)) {
             setRecoveringState(false);
           } else {
             const ytTimedOut = evaluateRecoveryTimeout({
@@ -1243,37 +1252,35 @@ export function useWebPlayer({
             }
           }
         }
-        if (yt) {
-          const yKey = `${s.uid || s.id}:${s._recoveryNonce || 0}`;
-          const ywd = evaluateYouTubeWatchdog({
-            key: yKey,
-            playerState: ytState,
-            time,
-            duration: dur,
-            isHidden: isDocumentHidden(),
-            bgAudioFailed: Boolean(s._bgAudioFailed),
-            nowMs,
-            tracker: ytWatchdogRef.current,
-          });
-          ytWatchdogRef.current = ywd.nextTracker;
-          if (ywd.action === 'ended') {
-            handleTrackEndRef.current?.(d);
-            return;
+        const yKey = `${s.uid || s.id}:${s._recoveryNonce || 0}`;
+        const ywd = evaluateYouTubeWatchdog({
+          key: yKey,
+          playerState: ytState,
+          time,
+          duration: dur,
+          isHidden: isDocumentHidden(),
+          bgAudioFailed: Boolean(s._bgAudioFailed),
+          nowMs,
+          tracker: ytWatchdogRef.current,
+        });
+        ytWatchdogRef.current = ywd.nextTracker;
+        if (ywd.action === 'ended') {
+          handleTrackEndRef.current?.(d);
+          return;
+        }
+        if (ywd.action === 'fallback') {
+          const resumeAt = Math.max(time, currentTimeRef.current || 0);
+          handleYouTubeBackgroundFallbackRef.current?.(d, resumeAt);
+          return;
+        }
+        if (ywd.action === 'skip') {
+          setRecoveringState(false);
+          if (hasNextRef.current) {
+            onNextRef.current?.({ fromError: true, failedSong: s });
+          } else {
+            setPlayingState(false);
           }
-          if (ywd.action === 'fallback') {
-            const resumeAt = Math.max(time, currentTimeRef.current || 0);
-            handleYouTubeBackgroundFallbackRef.current?.(d, resumeAt);
-            return;
-          }
-          if (ywd.action === 'skip') {
-            setRecoveringState(false);
-            if (hasNextRef.current) {
-              onNextRef.current?.({ fromError: true, failedSong: s });
-            } else {
-              setPlayingState(false);
-            }
-            return;
-          }
+          return;
         }
       }
 

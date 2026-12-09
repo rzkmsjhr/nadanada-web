@@ -10,6 +10,8 @@ export const NEAR_END_STALL_TIMEOUT_MS = 2500;
 export const YT_END_OVERSHOOT_GRACE_MS = 2500;
 export const YT_NEAR_END_STALL_TIMEOUT_MS = 2000;
 export const YT_HIDDEN_STALL_TIMEOUT_MS = 3500;
+export const YT_VISIBLE_STALL_TIMEOUT_MS = 7000;
+export const YT_BUFFERING_STALL_TIMEOUT_MS = 9500;
 
 export function resolveEffectiveAudioDuration(audioDuration, expectedDuration) {
   const aDur = Number(audioDuration);
@@ -234,6 +236,24 @@ export function evaluateYouTubeWatchdog({
     playerState !== 1 &&
     playerState !== 3 &&
     nowMs - nextStateSinceMs >= YT_HIDDEN_STALL_TIMEOUT_MS
+  ) {
+    return { action: bgAudioFailed ? 'skip' : 'fallback', nextTracker };
+  }
+
+  if (
+    !isHidden &&
+    playerState !== 1 &&
+    playerState !== 3 &&
+    nowMs - nextLastAdvanceMs >= YT_VISIBLE_STALL_TIMEOUT_MS &&
+    (nowMs - nextStateSinceMs >= YT_VISIBLE_STALL_TIMEOUT_MS || playerState === -1 || playerState === 2 || playerState === 5)
+  ) {
+    return { action: bgAudioFailed ? 'skip' : 'fallback', nextTracker };
+  }
+
+  if (
+    playerState === 3 &&
+    nowMs - nextStateSinceMs >= YT_BUFFERING_STALL_TIMEOUT_MS &&
+    nowMs - nextLastAdvanceMs >= YT_BUFFERING_STALL_TIMEOUT_MS
   ) {
     return { action: bgAudioFailed ? 'skip' : 'fallback', nextTracker };
   }

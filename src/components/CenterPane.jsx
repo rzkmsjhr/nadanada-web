@@ -56,6 +56,7 @@ const TrackListRow = React.memo(function TrackListRow({
   cachedAlbumPlaylistId,
   hideAlbumLink = false,
   showQueueBtn,
+  showDeleteBtn = true,
   canReorder,
   isDraggingThis,
   dropEdge,
@@ -257,15 +258,17 @@ const TrackListRow = React.memo(function TrackListRow({
                 </button>
               )}
 
-              <button
-                type="button"
-                className="icon-btn is-danger"
-                title="Remove"
-                aria-label={`Remove ${track.title}`}
-                onClick={() => handlersRef.current.onDeleteTrack(track, idx)}
-              >
-                <Trash2 size={15} />
-              </button>
+              {showDeleteBtn && (
+                <button
+                  type="button"
+                  className="icon-btn is-danger"
+                  title="Remove"
+                  aria-label={`Remove ${track.title}`}
+                  onClick={() => handlersRef.current.onDeleteTrack(track, idx)}
+                >
+                  <Trash2 size={15} />
+                </button>
+              )}
             </div>
 
             <button
@@ -281,6 +284,7 @@ const TrackListRow = React.memo(function TrackListRow({
                   isLikedRow,
                   inQueue,
                   showQueueBtn,
+                  showDeleteBtn,
                 });
               }}
             >
@@ -343,9 +347,11 @@ function DeckMediaLayer({
   );
 
   const pendingYtSeekRef = useRef(0);
+  const ytAutoResumeAttemptsRef = useRef(0);
 
   useEffect(() => {
     warmedVideoIdRef.current = null;
+    ytAutoResumeAttemptsRef.current = 0;
     pendingYtSeekRef.current = deckSong?._seekOnLoad > 0 ? Math.floor(deckSong._seekOnLoad) : 0;
   }, [deckSong?.id, deckSong?._recoveryNonce, deckSong?._seekOnLoad]);
 
@@ -477,10 +483,12 @@ function DeckMediaLayer({
 
   useEffect(() => {
     ytHasStartedRef.current = false;
+    ytAutoResumeAttemptsRef.current = 0;
     if (!hasValidVideo || !isActiveDeck || deckSong?._bgAudioFailed) return undefined;
     const hiddenNow = isDocumentHidden();
-    const waitMs = hiddenNow ? 3500 : 9000;
-    const timer = setTimeout(() => {
+    const waitMs = hiddenNow ? 3500 : 6500;
+
+    const tryFallback = (allowBuffering) => {
       const liveSong = deckSongRef.current;
       if (
         ytHasStartedRef.current ||
@@ -500,14 +508,44 @@ function DeckMediaLayer({
           resumeSecs = Math.max(resumeSecs, Math.floor(yt.getCurrentTime?.() || resumeSecs));
         }
       } catch {}
-      if (ytState === 1 || (!isDocumentHidden() && ytState === 3)) {
+      if (ytState === 1 || (!allowBuffering && !isDocumentHidden() && ytState === 3)) {
         return;
       }
-      if (ytState !== 1) {
-        playerRef.current?.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
+      playerRef.current?.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
+    };
+
+    const nudgeTimer = setTimeout(() => {
+      const liveSong = deckSongRef.current;
+      if (
+        ytHasStartedRef.current ||
+        !isActiveDeckRef.current ||
+        !liveSong ||
+        liveSong._bgAudioFailed ||
+        !playerRef.current?.isPlayingRef?.current ||
+        ytAutoResumeAttemptsRef.current >= 3
+      ) {
+        return;
       }
-    }, waitMs);
-    return () => clearTimeout(timer);
+      try {
+        const yt = ytRef.current;
+        const ytState = yt?.getPlayerState?.();
+        if (yt && ytState !== 1 && ytState !== 3) {
+          ytAutoResumeAttemptsRef.current += 1;
+          if (!playerRef.current?.isMuted) yt.unMute?.();
+          if (!isCrossfadingRef.current) playerRef.current?.syncActiveDeckVolume?.(deckIdx);
+          yt.playVideo?.();
+        }
+      } catch {}
+    }, 1500);
+
+    const timer = setTimeout(() => tryFallback(false), waitMs);
+    const maxWaitTimer = hiddenNow ? null : setTimeout(() => tryFallback(true), 9000);
+
+    return () => {
+      clearTimeout(nudgeTimer);
+      clearTimeout(timer);
+      if (maxWaitTimer) clearTimeout(maxWaitTimer);
+    };
   }, [hasValidVideo, isActiveDeck, deckSong?.id, deckSong?._recoveryNonce, deckSong?._bgAudioFailed, deckIdx]);
 
   useEffect(() => {
@@ -648,11 +686,27 @@ function DeckMediaLayer({
                     e.target.setVolume?.(0);
                     player.markDeckReady(deckIdx);
                   }
+                } else if (e.data === 5) {
+                  if (isCrossfadingRef.current) {
+                    try {
+                      if (!player.isMuted) e.target.unMute?.();
+                      e.target.playVideo?.();
+                    } catch {}
+                    player.markDeckReady(deckIdx);
+                  } else if (warmedVideoIdRef.current !== videoId) {
+                    warmedVideoIdRef.current = videoId;
+                    try {
+                      if (!player.isMuted) e.target.unMute?.();
+                      e.target.setVolume?.(0);
+                    } catch {}
+                    player.markDeckReady(deckIdx);
+                  }
                 }
                 return;
               }
               if (e.data === 1) {
                 ytHasStartedRef.current = true;
+                ytAutoResumeAttemptsRef.current = 0;
                 standbyPauseAtRef.current = 0;
                 player.enforceSinglePlayback?.(deckIdx, 'youtube');
                 if (!isCrossfadingRef.current) player.syncActiveDeckVolume(deckIdx);
@@ -667,6 +721,18 @@ function DeckMediaLayer({
                 player.clearRecovering?.(deckIdx);
                 player.setIsPlaying(true);
                 player.setIsBuffering(false);
+              } else if (e.data === 5) {
+                if (
+                  (player.isPlayingRef?.current || isCrossfadingRef.current) &&
+                  ytAutoResumeAttemptsRef.current < 3
+                ) {
+                  ytAutoResumeAttemptsRef.current += 1;
+                  try {
+                    if (!player.isMuted) e.target.unMute?.();
+                    if (!isCrossfadingRef.current) player.syncActiveDeckVolume(deckIdx);
+                    e.target.playVideo?.();
+                  } catch {}
+                }
               } else if (e.data === 2) {
                 if (
                   standbyPauseAtRef.current &&
@@ -675,7 +741,7 @@ function DeckMediaLayer({
                 ) {
                   standbyPauseAtRef.current = 0;
                   try {
-                    e.target.unMute?.();
+                    if (!player.isMuted) e.target.unMute?.();
                     if (!isCrossfadingRef.current) player.syncActiveDeckVolume(deckIdx);
                     e.target.playVideo?.();
                   } catch {}
@@ -692,6 +758,21 @@ function DeckMediaLayer({
                     } catch {}
                     player.handleYouTubeBackgroundFallback?.(deckIdx, resumeSecs);
                   }
+                  return;
+                }
+                if (
+                  !ytHasStartedRef.current &&
+                  (player.isPlayingRef?.current || isCrossfadingRef.current) &&
+                  !player.isRecoveringRef?.current &&
+                  Date.now() >= (player.programmaticPauseUntilRef?.current || 0) &&
+                  ytAutoResumeAttemptsRef.current < 3
+                ) {
+                  ytAutoResumeAttemptsRef.current += 1;
+                  try {
+                    if (!player.isMuted) e.target.unMute?.();
+                    if (!isCrossfadingRef.current) player.syncActiveDeckVolume(deckIdx);
+                    e.target.playVideo?.();
+                  } catch {}
                   return;
                 }
                 if (
@@ -982,7 +1063,7 @@ export default function CenterPane({
         actionTriggerRef.current = anchorEl;
         const rect = anchorEl.getBoundingClientRect();
         const menuWidth = 192;
-        const itemCount = meta.showQueueBtn ? 5 : 4;
+        const itemCount = 3 + (meta.showQueueBtn ? 1 : 0) + (meta.showDeleteBtn !== false ? 1 : 0);
         const estHeight = itemCount * 40 + 12;
         const left = Math.max(8, Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8));
         const openBelow = rect.bottom + estHeight + 12 <= window.innerHeight;
@@ -1034,6 +1115,7 @@ export default function CenterPane({
     const albumTitle = resolveDisplayAlbumTitle(track, cachedAlbumInfo);
     const isLikedRow = !isAlbumItem && Boolean(isLiked(track.id));
     const showQueueBtn = !isAlbumItem && centerMode !== 'queue';
+    const showDeleteBtn = !isAlbumItem && centerMode !== 'search';
     const inQueue = showQueueBtn ? isTrackInQueue(queueMatcher, track) : false;
 
     return (
@@ -1052,6 +1134,7 @@ export default function CenterPane({
         cachedAlbumPlaylistId={cachedAlbumInfo?.albumPlaylistId || null}
         hideAlbumLink={hideAlbumLink}
         showQueueBtn={showQueueBtn}
+        showDeleteBtn={showDeleteBtn}
         canReorder={canReorder}
         isDraggingThis={canReorder && dragIdx === idx}
         dropEdge={canReorder && dropTarget?.idx === idx ? dropTarget.edge : null}
@@ -1486,18 +1569,20 @@ export default function CenterPane({
               </button>
             )}
 
-            <button
-              type="button"
-              role="menuitem"
-              className="track-action-menu-item is-danger"
-              onClick={() => {
-                onDeleteTrack(actionMenu.track, actionMenu.idx);
-                closeActionMenu();
-              }}
-            >
-              <Trash2 size={15} />
-              <span>Remove</span>
-            </button>
+            {actionMenu.showDeleteBtn !== false && (
+              <button
+                type="button"
+                role="menuitem"
+                className="track-action-menu-item is-danger"
+                onClick={() => {
+                  onDeleteTrack(actionMenu.track, actionMenu.idx);
+                  closeActionMenu();
+                }}
+              >
+                <Trash2 size={15} />
+                <span>Remove</span>
+              </button>
+            )}
           </div>,
           document.body
         )}

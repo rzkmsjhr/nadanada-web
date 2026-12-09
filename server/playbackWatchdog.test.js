@@ -10,6 +10,8 @@ import {
   YT_END_OVERSHOOT_GRACE_MS,
   YT_NEAR_END_STALL_TIMEOUT_MS,
   YT_HIDDEN_STALL_TIMEOUT_MS,
+  YT_VISIBLE_STALL_TIMEOUT_MS,
+  YT_BUFFERING_STALL_TIMEOUT_MS,
   evaluateAudioWatchdog,
   evaluateYouTubeWatchdog,
   evaluateRecoveryTimeout,
@@ -223,6 +225,139 @@ test('evaluateYouTubeWatchdog detects ended state, near-end freeze, wall-clock o
     },
   });
   assert.equal(hiddenBgFailed.action, 'skip');
+});
+
+test('evaluateYouTubeWatchdog handles visible-tab CUED/UNSTARTED stalls, prolonged buffering stalls, and normal playback', () => {
+  assert.equal(YT_VISIBLE_STALL_TIMEOUT_MS, 7000);
+  assert.equal(YT_BUFFERING_STALL_TIMEOUT_MS, 9500);
+
+  // Visible CUED (5) stays 'none' below timeout, then falls back at YT_VISIBLE_STALL_TIMEOUT_MS
+  let vis = evaluateYouTubeWatchdog({
+    key: 'vis1:0',
+    playerState: 5,
+    time: 0,
+    duration: 210,
+    isHidden: false,
+    nowMs: 1000,
+    tracker: null,
+  });
+  assert.equal(vis.action, 'none');
+
+  vis = evaluateYouTubeWatchdog({
+    key: 'vis1:0',
+    playerState: 5,
+    time: 0,
+    duration: 210,
+    isHidden: false,
+    nowMs: 1000 + YT_VISIBLE_STALL_TIMEOUT_MS - 100,
+    tracker: vis.nextTracker,
+  });
+  assert.equal(vis.action, 'none');
+
+  vis = evaluateYouTubeWatchdog({
+    key: 'vis1:0',
+    playerState: 2, // oscillating CUED -> PAUSED without advancing
+    time: 0,
+    duration: 210,
+    isHidden: false,
+    nowMs: 1000 + YT_VISIBLE_STALL_TIMEOUT_MS,
+    tracker: vis.nextTracker,
+  });
+  assert.equal(vis.action, 'fallback');
+
+  const visSkip = evaluateYouTubeWatchdog({
+    key: 'vis1:0',
+    playerState: -1,
+    time: 0,
+    duration: 210,
+    isHidden: false,
+    bgAudioFailed: true,
+    nowMs: 1000 + YT_VISIBLE_STALL_TIMEOUT_MS,
+    tracker: {
+      key: 'vis1:0',
+      lastTime: 0,
+      lastAdvanceMs: 1000,
+      stateSinceMs: 1000,
+      lastState: -1,
+    },
+  });
+  assert.equal(visSkip.action, 'skip');
+
+  // Stuck BUFFERING (3) triggers fallback at YT_BUFFERING_STALL_TIMEOUT_MS if time does not advance
+  let buf = evaluateYouTubeWatchdog({
+    key: 'buf1:0',
+    playerState: 3,
+    time: 12,
+    duration: 210,
+    isHidden: false,
+    nowMs: 5000,
+    tracker: null,
+  });
+  assert.equal(buf.action, 'none');
+
+  buf = evaluateYouTubeWatchdog({
+    key: 'buf1:0',
+    playerState: 3,
+    time: 12,
+    duration: 210,
+    isHidden: false,
+    nowMs: 5000 + YT_VISIBLE_STALL_TIMEOUT_MS,
+    tracker: buf.nextTracker,
+  });
+  assert.equal(buf.action, 'none');
+
+  buf = evaluateYouTubeWatchdog({
+    key: 'buf1:0',
+    playerState: 3,
+    time: 12,
+    duration: 210,
+    isHidden: false,
+    nowMs: 5000 + YT_BUFFERING_STALL_TIMEOUT_MS,
+    tracker: buf.nextTracker,
+  });
+  assert.equal(buf.action, 'fallback');
+
+  // Buffering that makes time progress does not trip the watchdog
+  let healthyBuf = evaluateYouTubeWatchdog({
+    key: 'buf2:0',
+    playerState: 3,
+    time: 12,
+    duration: 210,
+    isHidden: false,
+    nowMs: 10000,
+    tracker: null,
+  });
+  healthyBuf = evaluateYouTubeWatchdog({
+    key: 'buf2:0',
+    playerState: 3,
+    time: 13.5,
+    duration: 210,
+    isHidden: false,
+    nowMs: 10000 + YT_BUFFERING_STALL_TIMEOUT_MS,
+    tracker: healthyBuf.nextTracker,
+  });
+  assert.equal(healthyBuf.action, 'none');
+
+  // Healthy active playback (state 1) never triggers stall
+  let playing = evaluateYouTubeWatchdog({
+    key: 'play1:0',
+    playerState: 1,
+    time: 20,
+    duration: 210,
+    isHidden: false,
+    nowMs: 20000,
+    tracker: null,
+  });
+  playing = evaluateYouTubeWatchdog({
+    key: 'play1:0',
+    playerState: 1,
+    time: 30,
+    duration: 210,
+    isHidden: false,
+    nowMs: 30000,
+    tracker: playing.nextTracker,
+  });
+  assert.equal(playing.action, 'none');
 });
 
 test('evaluateRecoveryTimeout bounds stuck audio recovery attempts cleanly', () => {
