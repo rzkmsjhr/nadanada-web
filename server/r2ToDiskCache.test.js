@@ -507,7 +507,9 @@ test('S3 overflow mode skips uploads while disk has room, spills evicted files t
     );
     assert.deepEqual(getStorageCacheSummary(), {
       diskMaxCacheMb: 50,
+      writePriority: ['disk', 's3'],
       s3: { enabled: true, mode: 'overflow', bucket: 'flac-storage', maxCacheMb: 50 },
+      r2: { enabled: false, mode: 'disabled', bucket: null, maxCacheMb: 4000 },
     });
 
     // 1. Download track while local cache is under 50 MB -> ZERO S3 uploads
@@ -575,6 +577,230 @@ test('S3 overflow mode skips uploads while disk has room, spills evicted files t
   } finally {
     await Promise.all([
       new Promise((r) => s3Server.close(r)),
+      new Promise((r) => upstreamServer.close(r)),
+    ]);
+    try { fs.rmSync(tmpCacheDir, { recursive: true, force: true }); } catch {}
+    restoreEnv(savedEnv);
+  }
+});
+
+test('3-tier Disk -> Altare S3 -> Cloudflare R2 spill cascade handles legacy R2 reads, R2 room overflow, and R2 full S3-prune fallback', async () => {
+  const savedEnv = snapshotEnv();
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-3tier-'));
+
+  const payloadSmall = makeValidFlacPayload(0x71, 300 * 1024);
+  const payloadLegacyR2 = makeValidFlacPayload(0x72, 300 * 1024);
+
+  const s3Objects = new Map();
+  const r2Objects = new Map([
+    [
+      'hifi/kuwo_legacy_r2.flac',
+      { body: payloadLegacyR2, reportedSize: 20 * 1024 * 1024, lastModified: '2026-01-01T00:00:00.000Z' },
+    ],
+  ]);
+
+  const s3Puts = [];
+  const s3Deletes = [];
+  const r2Puts = [];
+  const r2Deletes = [];
+  let upstreamHits = 0;
+
+  const makeMockBucketServer = (prefix, store, puts, deletes) =>
+    http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, 'http://127.0.0.1');
+      if (req.method === 'GET' && reqUrl.searchParams.get('list-type') === '2') {
+        const contents = [...store.entries()]
+          .map(
+            ([key, meta]) => `
+              <Contents>
+                <Key>${key}</Key>
+                <LastModified>${meta.lastModified}</LastModified>
+                <Size>${meta.reportedSize}</Size>
+              </Contents>`
+          )
+          .join('');
+        res.writeHead(200, { 'Content-Type': 'application/xml' });
+        res.end(
+          `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`
+        );
+        return;
+      }
+
+      const key = reqUrl.pathname.startsWith(prefix)
+        ? decodeURIComponent(reqUrl.pathname.slice(prefix.length))
+        : '';
+
+      if (req.method === 'HEAD' && key) {
+        const item = store.get(key);
+        if (item) res.writeHead(200, { 'Content-Length': String(item.body.length) });
+        else res.writeHead(404);
+        res.end();
+        return;
+      }
+
+      if (req.method === 'PUT' && key) {
+        puts.push(key);
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          store.set(key, {
+            body: buf,
+            reportedSize: buf.length,
+            lastModified: new Date().toISOString(),
+          });
+          res.writeHead(200);
+          res.end();
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && key) {
+        const item = store.get(key);
+        if (!item) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'audio/flac', 'Content-Length': String(item.body.length) });
+        res.end(item.body);
+        return;
+      }
+
+      if (req.method === 'DELETE' && key) {
+        deletes.push(key);
+        store.delete(key);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+  const s3Server = makeMockBucketServer('/flac-storage/', s3Objects, s3Puts, s3Deletes);
+  const r2Server = makeMockBucketServer('/mysongs-hifi/', r2Objects, r2Puts, r2Deletes);
+  const upstreamServer = http.createServer((_req, res) => {
+    upstreamHits += 1;
+    res.writeHead(200, { 'Content-Type': 'audio/flac', 'Content-Length': String(payloadSmall.length) });
+    res.end(payloadSmall);
+  });
+
+  await Promise.all([
+    new Promise((r) => s3Server.listen(0, '127.0.0.1', r)),
+    new Promise((r) => r2Server.listen(0, '127.0.0.1', r)),
+    new Promise((r) => upstreamServer.listen(0, '127.0.0.1', r)),
+  ]);
+
+  try {
+    const s3Port = s3Server.address().port;
+    const r2Port = r2Server.address().port;
+    const upstreamPort = upstreamServer.address().port;
+
+    for (const k of ENV_KEYS) delete process.env[k];
+    process.env.HIFI_CACHE_DIR = tmpCacheDir;
+    process.env.MAX_HIFI_CACHE_MB = '50';
+    process.env.S3_ENDPOINT = `http://127.0.0.1:${s3Port}`;
+    process.env.S3_BUCKET = 'flac-storage';
+    process.env.S3_REGION = 'auto';
+    process.env.AWS_ACCESS_KEY_ID = 'ak-s3';
+    process.env.AWS_SECRET_ACCESS_KEY = 'sk-s3';
+    process.env.S3_MAX_CACHE_MB = '50';
+
+    process.env.R2_ENDPOINT = `http://127.0.0.1:${r2Port}`;
+    process.env.R2_BUCKET = 'mysongs-hifi';
+    process.env.R2_ACCESS_KEY_ID = 'ak-r2';
+    process.env.R2_SECRET_ACCESS_KEY = 'sk-r2';
+    process.env.R2_PUBLIC_URL = 'https://cdn.example.com';
+    process.env.R2_MAX_CACHE_MB = '50';
+
+    fs.writeFileSync(
+      path.join(tmpCacheDir, 'direct-urls.json'),
+      JSON.stringify({
+        kuwo_disk_only: { url: `http://127.0.0.1:${upstreamPort}/disk.flac`, ts: Date.now() },
+      })
+    );
+
+    const { resetR2CacheStateForTest, spillFileToRemoteStorage, isR2OverflowOnly } = await import('./r2Cache.js');
+    resetR2CacheStateForTest();
+    assert.equal(isR2OverflowOnly(), true, 'Must stay in overflow mode even when R2_PUBLIC_URL is set');
+
+    const { handleHifiStream, ensureCachedFlac, getStorageCacheSummary } = await import(
+      `./hifi.js?3tier=${Date.now()}`
+    );
+    assert.deepEqual(getStorageCacheSummary(), {
+      diskMaxCacheMb: 50,
+      writePriority: ['disk', 's3', 'r2'],
+      s3: { enabled: true, mode: 'overflow', bucket: 'flac-storage', maxCacheMb: 50 },
+      r2: { enabled: true, mode: 'overflow_if_room', bucket: 'mysongs-hifi', maxCacheMb: 50 },
+    });
+
+    // 1. Fresh track when disk has room -> ZERO S3 or R2 writes
+    const res1 = createMockRes();
+    await handleHifiStream(
+      Object.assign(new EventEmitter(), { query: { id: 'kuwo_disk_only' }, params: {}, headers: {} }),
+      res1
+    );
+    await res1.done;
+    await ensureCachedFlac('kuwo_disk_only');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(s3Puts.length, 0);
+    assert.equal(r2Puts.length, 0);
+
+    // 2. Track residing only in legacy Cloudflare R2 plays cleanly with 0 upstream hits
+    const upstreamBeforeR2Read = upstreamHits;
+    const resLegacy = createMockRes();
+    await handleHifiStream(
+      Object.assign(new EventEmitter(), { query: { id: 'kuwo_legacy_r2' }, params: {}, headers: {} }),
+      resLegacy
+    );
+    const bodyLegacy = await resLegacy.done;
+    assert.equal(resLegacy.statusCode, 200);
+    assert.equal(bodyLegacy.equals(payloadLegacyR2), true);
+    assert.equal(upstreamHits, upstreamBeforeR2Read);
+
+    // 3. Spill cascade:
+    const tempSpill1 = path.join(tmpCacheDir, 'spill_a.tmp');
+    const tempSpill2 = path.join(tmpCacheDir, 'spill_b.tmp');
+    const tempSpill3 = path.join(tmpCacheDir, 'spill_c.tmp');
+    fs.writeFileSync(tempSpill1, payloadSmall);
+    fs.writeFileSync(tempSpill2, payloadSmall);
+    fs.writeFileSync(tempSpill3, payloadSmall);
+
+    // 3a. S3 has room (0 MB < 50 MB) -> spills to S3
+    assert.equal(await spillFileToRemoteStorage('kuwo_spill_1', tempSpill1), true);
+    assert.deepEqual(s3Puts, ['hifi/kuwo_spill_1.flac']);
+    assert.equal(r2Puts.length, 0);
+
+    // 3b. Mark S3 as full (52 MB >= 50 MB) while R2 still has room (20 MB < 50 MB) -> spills to Cloudflare R2
+    resetR2CacheStateForTest();
+    s3Objects.set('hifi/kuwo_s3_full.flac', {
+      body: payloadSmall,
+      reportedSize: 52 * 1024 * 1024,
+      lastModified: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(await spillFileToRemoteStorage('kuwo_spill_2', tempSpill2), true);
+    assert.deepEqual(r2Puts, ['hifi/kuwo_spill_2.flac']);
+    assert.equal(r2Deletes.length, 0, 'Must never auto-delete from Cloudflare R2');
+
+    // 3c. Now mark R2 as ALREADY full too (52 MB >= 50 MB) -> 0 writes/deletes on R2; prunes oldest S3 & writes to S3
+    resetR2CacheStateForTest();
+    r2Objects.set('hifi/kuwo_r2_full.flac', {
+      body: payloadSmall,
+      reportedSize: 52 * 1024 * 1024,
+      lastModified: '2026-01-02T00:00:00.000Z',
+    });
+    const r2PutsBeforeFull = r2Puts.length;
+    assert.equal(await spillFileToRemoteStorage('kuwo_spill_3', tempSpill3), true);
+    assert.equal(r2Puts.length, r2PutsBeforeFull, 'Must not write to R2 once R2 is at/above limit');
+    assert.equal(r2Deletes.length, 0, 'Must never auto-delete from R2 even when full');
+    assert.ok(s3Deletes.includes('hifi/kuwo_s3_full.flac'), 'Must prune oldest S3 object to stay under S3 quota');
+    assert.ok(s3Puts.includes('hifi/kuwo_spill_3.flac'), 'Must write to S3 after pruning S3');
+  } finally {
+    await Promise.all([
+      new Promise((r) => s3Server.close(r)),
+      new Promise((r) => r2Server.close(r)),
       new Promise((r) => upstreamServer.close(r)),
     ]);
     try { fs.rmSync(tmpCacheDir, { recursive: true, force: true }); } catch {}

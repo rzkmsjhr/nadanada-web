@@ -21,6 +21,8 @@ import {
     isFileProtectedByR2,
     isR2OverflowOnly,
     getR2StorageStatus,
+    getTieredStorageStatus,
+    getStorageBackendsConfig,
     resetR2CacheStateForTest,
 } from './r2Cache.js';
 
@@ -375,6 +377,90 @@ test('Altare U3 / S3 config defaults to 9500 MB quota, overflow-only mode withou
         assert.equal(getR2Config().maxBytes, 9216 * 1024 * 1024);
         assert.equal(getR2StorageStatus().maxCacheMb, 9216);
     } finally {
+        resetR2CacheStateForTest();
+        restoreEnv(savedEnv);
+    }
+});
+
+test('Dual S3 + Cloudflare R2 stays overflow-only despite R2_PUBLIC_URL and reads/signs each bucket accurately', async () => {
+    const savedEnv = snapshotEnv();
+    resetR2CacheStateForTest();
+
+    const s3Server = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (req.method === 'HEAD' && u.pathname === '/flac-storage/hifi/in_s3.flac') {
+            res.writeHead(200, { 'Content-Length': '512' });
+            res.end();
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    const r2Server = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (req.method === 'HEAD' && u.pathname === '/mysongs-hifi/hifi/in_r2.flac') {
+            res.writeHead(200, { 'Content-Length': '512' });
+            res.end();
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+
+    await Promise.all([
+        new Promise((r) => s3Server.listen(0, '127.0.0.1', r)),
+        new Promise((r) => r2Server.listen(0, '127.0.0.1', r)),
+    ]);
+
+    try {
+        const s3Port = s3Server.address().port;
+        const r2Port = r2Server.address().port;
+
+        for (const k of R2_ENV_KEYS) delete process.env[k];
+        process.env.S3_ENDPOINT = `http://127.0.0.1:${s3Port}`;
+        process.env.S3_BUCKET = 'flac-storage';
+        process.env.S3_REGION = 'auto';
+        process.env.AWS_ACCESS_KEY_ID = 'ak-s3';
+        process.env.AWS_SECRET_ACCESS_KEY = 'sk-s3';
+
+        process.env.R2_ENDPOINT = `http://127.0.0.1:${r2Port}`;
+        process.env.R2_BUCKET = 'mysongs-hifi';
+        process.env.R2_ACCESS_KEY_ID = 'ak-r2';
+        process.env.R2_SECRET_ACCESS_KEY = 'sk-r2';
+        process.env.R2_PUBLIC_URL = 'https://pub-legacy.r2.dev';
+
+        assert.equal(isR2Enabled(), true);
+        assert.equal(isR2OverflowOnly(), true, 'R2_PUBLIC_URL must not disable overflow mode when S3 is configured');
+
+        const backends = getStorageBackendsConfig();
+        assert.equal(backends.s3.overflowOnly, true);
+        assert.equal(backends.r2.manualDeleteOnly, true);
+
+        assert.deepEqual(getTieredStorageStatus(14336), {
+            diskMaxCacheMb: 14336,
+            writePriority: ['disk', 's3', 'r2'],
+            s3: { enabled: true, mode: 'overflow', bucket: 'flac-storage', maxCacheMb: 9500 },
+            r2: { enabled: true, mode: 'overflow_if_room', bucket: 'mysongs-hifi', maxCacheMb: 4000 },
+        });
+
+        assert.equal(await checkR2ObjectExists('in_s3'), true);
+        const reqS3 = buildSignedR2GetRequest('in_s3');
+        assert.equal(reqS3.url, `http://127.0.0.1:${s3Port}/flac-storage/hifi/in_s3.flac`);
+        assert.equal(reqS3.backendId, 's3');
+        assert.match(reqS3.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=ak-s3\//);
+
+        assert.equal(await checkR2ObjectExists('in_r2'), true);
+        const reqR2 = buildSignedR2GetRequest('in_r2');
+        assert.equal(reqR2.url, `http://127.0.0.1:${r2Port}/mysongs-hifi/hifi/in_r2.flac`);
+        assert.equal(reqR2.backendId, 'r2');
+        assert.match(reqR2.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=ak-r2\//);
+
+        assert.equal(await checkR2ObjectExists('nowhere'), false);
+    } finally {
+        await Promise.all([
+            new Promise((r) => s3Server.close(r)),
+            new Promise((r) => r2Server.close(r)),
+        ]);
         resetR2CacheStateForTest();
         restoreEnv(savedEnv);
     }

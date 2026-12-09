@@ -6,6 +6,7 @@ const R2_KNOWN_HIT_TTL_MS = 30 * 60 * 1000;
 const R2_KNOWN_MISS_TTL_MS = 10 * 60 * 1000;
 const R2_KNOWN_MAX = 5000;
 const R2_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+const USAGE_CACHE_TTL_MS = 2 * 60 * 1000;
 
 const r2KnownCache = new Map();
 const r2InFlightChecks = new Map();
@@ -15,9 +16,14 @@ const r2UploadQueuedIds = new Set();
 const r2ProtectedFilePaths = new Set();
 let r2UploadDrainRunning = false;
 let r2DeferCheck = null;
-let lastR2PruneAt = 0;
-let r2InFlightPrune = null;
-let uploadedBytesSincePrune = 0;
+
+const lastPruneAtByBackend = { s3: 0, r2: 0 };
+const inFlightPruneByBackend = { s3: null, r2: null };
+const uploadedBytesSincePruneByBackend = { s3: 0, r2: 0 };
+const backendUsageCache = {
+  s3: { totalBytes: null, ts: 0 },
+  r2: { totalBytes: null, ts: 0 },
+};
 
 export function setR2BackgroundDeferCheck(fn) {
   r2DeferCheck = typeof fn === 'function' ? fn : null;
@@ -52,62 +58,150 @@ function parseOverflowSetting(rawVal, defaultVal) {
   return defaultVal;
 }
 
-export function getR2Config() {
-  const endpointRaw =
-    process.env.S3_ENDPOINT ||
+export function getStorageBackendsConfig() {
+  const s3Endpoint = String(process.env.S3_ENDPOINT || '').replace(/\/+$/, '');
+  const s3Bucket = String(process.env.S3_BUCKET || '').trim();
+  const s3Region =
+    String(process.env.S3_REGION || process.env.AWS_REGION || 'auto').trim() || 'auto';
+  const s3AccessKeyId = String(
+    process.env.S3_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || ''
+  ).trim();
+  const s3SecretAccessKey = String(
+    process.env.S3_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY || ''
+  ).trim();
+  const s3PublicUrl = String(process.env.S3_PUBLIC_URL || '').replace(/\/+$/, '');
+  const s3MaxBytes =
+    Math.max(50, parseInt(process.env.S3_MAX_CACHE_MB || '9500', 10) || 9500) * 1024 * 1024;
+  const s3Enabled = Boolean(s3Endpoint && s3Bucket && s3AccessKeyId && s3SecretAccessKey);
+  const s3OverflowOnly = parseOverflowSetting(
+    process.env.S3_OVERFLOW_ONLY ?? process.env.S3_CACHE_MODE,
+    true
+  );
+
+  const r2EndpointRaw =
     process.env.R2_ENDPOINT ||
-    (process.env.R2_ACCOUNT_ID ? `https://${process.env.R2_ACCOUNT_ID.trim()}.r2.cloudflarestorage.com` : '');
-  const endpoint = String(endpointRaw || '').replace(/\/+$/, '');
-  const bucket = String(process.env.S3_BUCKET || process.env.R2_BUCKET || '').trim();
-  const region =
-    String(process.env.S3_REGION || process.env.AWS_REGION || process.env.R2_REGION || 'auto').trim() ||
-    'auto';
-  const accessKeyId = String(
-    process.env.S3_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID || process.env.R2_ACCESS_KEY_ID || ''
-  ).trim();
-  const secretAccessKey = String(
-    process.env.S3_SECRET_ACCESS_KEY ||
-      process.env.AWS_SECRET_ACCESS_KEY ||
-      process.env.R2_SECRET_ACCESS_KEY ||
-      ''
-  ).trim();
-  const publicUrl = String(process.env.S3_PUBLIC_URL || process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
-  const usingS3Env = Boolean(
-    process.env.S3_ENDPOINT ||
-      process.env.S3_BUCKET ||
-      process.env.S3_ACCESS_KEY_ID ||
-      process.env.AWS_ACCESS_KEY_ID
-  );
-  const defaultMaxMb = usingS3Env ? 9500 : 4000;
-  const rawMaxMb = process.env.S3_MAX_CACHE_MB || process.env.R2_MAX_CACHE_MB;
-  const maxBytes = Math.max(50, parseInt(rawMaxMb || String(defaultMaxMb), 10) || defaultMaxMb) * 1024 * 1024;
-  const overflowOnly = parseOverflowSetting(
-    process.env.S3_OVERFLOW_ONLY ??
-      process.env.R2_OVERFLOW_ONLY ??
-      process.env.S3_CACHE_MODE ??
-      process.env.R2_CACHE_MODE,
-    Boolean(usingS3Env && !publicUrl)
-  );
-  return { endpoint, bucket, region, accessKeyId, secretAccessKey, publicUrl, maxBytes, overflowOnly };
+    (process.env.R2_ACCOUNT_ID
+      ? `https://${process.env.R2_ACCOUNT_ID.trim()}.r2.cloudflarestorage.com`
+      : '');
+  const r2Endpoint = String(r2EndpointRaw || '').replace(/\/+$/, '');
+  const r2Bucket = String(process.env.R2_BUCKET || '').trim();
+  const r2Region = String(process.env.R2_REGION || 'auto').trim() || 'auto';
+  const r2AccessKeyId = String(process.env.R2_ACCESS_KEY_ID || '').trim();
+  const r2SecretAccessKey = String(process.env.R2_SECRET_ACCESS_KEY || '').trim();
+  const r2PublicUrl = String(process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
+  const r2MaxBytes =
+    Math.max(50, parseInt(process.env.R2_MAX_CACHE_MB || '4000', 10) || 4000) * 1024 * 1024;
+  const r2Enabled = Boolean(r2Endpoint && r2Bucket && r2AccessKeyId && r2SecretAccessKey);
+  const r2OverflowOnly = s3Enabled
+    ? true
+    : parseOverflowSetting(process.env.R2_OVERFLOW_ONLY ?? process.env.R2_CACHE_MODE, !r2PublicUrl);
+
+  return {
+    s3: {
+      id: 's3',
+      enabled: s3Enabled,
+      endpoint: s3Endpoint,
+      bucket: s3Bucket,
+      region: s3Region,
+      accessKeyId: s3AccessKeyId,
+      secretAccessKey: s3SecretAccessKey,
+      publicUrl: s3PublicUrl,
+      maxBytes: s3MaxBytes,
+      overflowOnly: s3OverflowOnly,
+    },
+    r2: {
+      id: 'r2',
+      enabled: r2Enabled,
+      endpoint: r2Endpoint,
+      bucket: r2Bucket,
+      region: r2Region,
+      accessKeyId: r2AccessKeyId,
+      secretAccessKey: r2SecretAccessKey,
+      publicUrl: r2PublicUrl,
+      maxBytes: r2MaxBytes,
+      overflowOnly: r2OverflowOnly,
+      manualDeleteOnly: s3Enabled,
+    },
+  };
+}
+
+function getEnabledBackendsInReadOrder() {
+  const { s3, r2 } = getStorageBackendsConfig();
+  const list = [];
+  if (s3.enabled) list.push(s3);
+  if (r2.enabled) list.push(r2);
+  return list;
+}
+
+function getBackendById(backendId = null) {
+  const { s3, r2 } = getStorageBackendsConfig();
+  if (backendId === 's3') return s3;
+  if (backendId === 'r2') return r2;
+  return s3.enabled ? s3 : r2;
+}
+
+export function getR2Config() {
+  const primary = getBackendById(null);
+  return {
+    endpoint: primary.endpoint,
+    bucket: primary.bucket,
+    region: primary.region,
+    accessKeyId: primary.accessKeyId,
+    secretAccessKey: primary.secretAccessKey,
+    publicUrl: primary.publicUrl,
+    maxBytes: primary.maxBytes,
+    overflowOnly: primary.overflowOnly,
+  };
 }
 
 export function isR2Enabled() {
-  const cfg = getR2Config();
-  return Boolean(cfg.endpoint && cfg.bucket && cfg.accessKeyId && cfg.secretAccessKey);
+  const { s3, r2 } = getStorageBackendsConfig();
+  return s3.enabled || r2.enabled;
 }
 
 export function isR2OverflowOnly() {
-  return isR2Enabled() && getR2Config().overflowOnly;
+  const { s3, r2 } = getStorageBackendsConfig();
+  if (s3.enabled) return s3.overflowOnly;
+  return r2.enabled && r2.overflowOnly;
 }
 
 export function getR2StorageStatus() {
-  const cfg = getR2Config();
-  const enabled = Boolean(cfg.endpoint && cfg.bucket && cfg.accessKeyId && cfg.secretAccessKey);
+  const primary = getBackendById(null);
   return {
-    enabled,
-    mode: !enabled ? 'disabled' : cfg.overflowOnly ? 'overflow' : 'mirror',
-    bucket: cfg.bucket || null,
-    maxCacheMb: Math.round(cfg.maxBytes / (1024 * 1024)),
+    enabled: primary.enabled,
+    mode: !primary.enabled ? 'disabled' : primary.overflowOnly ? 'overflow' : 'mirror',
+    bucket: primary.bucket || null,
+    maxCacheMb: Math.round(primary.maxBytes / (1024 * 1024)),
+  };
+}
+
+export function getTieredStorageStatus(diskMaxCacheMb = 0) {
+  const { s3, r2 } = getStorageBackendsConfig();
+  const writePriority = ['disk'];
+  if (s3.enabled) writePriority.push('s3');
+  if (r2.enabled) writePriority.push('r2');
+
+  let r2Mode = 'disabled';
+  if (r2.enabled) {
+    if (s3.enabled) r2Mode = 'overflow_if_room';
+    else r2Mode = r2.overflowOnly ? 'overflow' : 'mirror';
+  }
+
+  return {
+    diskMaxCacheMb,
+    writePriority,
+    s3: {
+      enabled: s3.enabled,
+      mode: !s3.enabled ? 'disabled' : s3.overflowOnly ? 'overflow' : 'mirror',
+      bucket: s3.bucket || null,
+      maxCacheMb: Math.round(s3.maxBytes / (1024 * 1024)),
+    },
+    r2: {
+      enabled: r2.enabled,
+      mode: r2Mode,
+      bucket: r2.bucket || null,
+      maxCacheMb: Math.round(r2.maxBytes / (1024 * 1024)),
+    },
   };
 }
 
@@ -121,33 +215,39 @@ export function getR2PublicUrl(trackId) {
   return `${publicUrl}/${getR2ObjectKey(trackId)}`;
 }
 
-export function buildSignedR2GetRequest(trackId, { range = null } = {}) {
-  const cfg = getR2Config();
+export function buildSignedR2GetRequest(trackId, { range = null, backendId = null } = {}) {
+  const known = trackId ? r2KnownCache.get(String(trackId)) : null;
+  const resolvedBackendId = backendId || (known?.exists && known.backend ? known.backend : null);
+  const backend = getBackendById(resolvedBackendId);
   const objectKey = getR2ObjectKey(trackId);
-  const url = `${cfg.endpoint}/${cfg.bucket}/${objectKey}`;
+  const url = `${backend.endpoint}/${backend.bucket}/${objectKey}`;
   const extraHeaders = {};
   if (range) extraHeaders.Range = range;
   const headers = signR2Request({
     method: 'GET',
     url,
     headers: extraHeaders,
-    accessKeyId: cfg.accessKeyId,
-    secretAccessKey: cfg.secretAccessKey,
-    region: cfg.region,
+    accessKeyId: backend.accessKeyId,
+    secretAccessKey: backend.secretAccessKey,
+    region: backend.region,
   });
-  return { url, headers, objectKey };
+  return { url, headers, objectKey, backendId: backend.id };
 }
 
 export function markR2TrackMissing(trackId) {
   if (!trackId) return;
-  setKnownCache(trackId, false);
+  setKnownCache(trackId, false, null);
 }
 
-function setKnownCache(trackId, exists) {
+function setKnownCache(trackId, exists, backendId = null) {
   if (!trackId) return;
   const key = String(trackId);
   if (r2KnownCache.has(key)) r2KnownCache.delete(key);
-  r2KnownCache.set(key, { exists: Boolean(exists), ts: Date.now() });
+  r2KnownCache.set(key, {
+    exists: Boolean(exists),
+    backend: exists ? backendId || getBackendById(null).id : null,
+    ts: Date.now(),
+  });
   while (r2KnownCache.size > R2_KNOWN_MAX) {
     const oldest = r2KnownCache.keys().next().value;
     if (oldest === undefined) break;
@@ -180,7 +280,7 @@ function encodeRfc3986(str) {
 }
 
 /**
- * Pure AWS4-HMAC-SHA256 signer for Cloudflare R2 S3-compatible API (zero SDK dependency).
+ * Pure AWS4-HMAC-SHA256 signer for S3-compatible / Cloudflare R2 / Altare U3 APIs (zero SDK dependency).
  */
 export function signR2Request({
   method = 'GET',
@@ -250,15 +350,19 @@ export function signR2Request({
   return outHeaders;
 }
 
-async function r2Fetch(method, targetUrl, { headers = {}, body = undefined, timeoutMs = 15000, duplex = undefined } = {}) {
-  const cfg = getR2Config();
+async function r2FetchForBackend(
+  backend,
+  method,
+  targetUrl,
+  { headers = {}, body = undefined, timeoutMs = 15000, duplex = undefined } = {}
+) {
   const signedHeaders = signR2Request({
     method,
     url: targetUrl,
     headers,
-    accessKeyId: cfg.accessKeyId,
-    secretAccessKey: cfg.secretAccessKey,
-    region: cfg.region,
+    accessKeyId: backend.accessKeyId,
+    secretAccessKey: backend.secretAccessKey,
+    region: backend.region,
   });
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -272,7 +376,8 @@ async function r2Fetch(method, targetUrl, { headers = {}, body = undefined, time
 }
 
 export async function checkR2ObjectExists(trackId, { timeoutMs = 1500 } = {}) {
-  if (!isR2Enabled() || !trackId) return false;
+  const backends = getEnabledBackendsInReadOrder();
+  if (backends.length === 0 || !trackId) return false;
   const keyStr = String(trackId);
   const cached = r2KnownCache.get(keyStr);
   if (cached) {
@@ -285,17 +390,28 @@ export async function checkR2ObjectExists(trackId, { timeoutMs = 1500 } = {}) {
   }
 
   const job = (async () => {
-    const { endpoint, bucket } = getR2Config();
-    const objectUrl = `${endpoint}/${bucket}/${getR2ObjectKey(keyStr)}`;
+    const objectKey = getR2ObjectKey(keyStr);
+    let sawTransientFailure = false;
     try {
-      const res = await r2Fetch('HEAD', objectUrl, { timeoutMs });
-      await res.body?.cancel?.();
-      const exists = res.status === 200;
-      if (res.status === 200 || res.status === 404) {
-        setKnownCache(keyStr, exists);
+      for (const backend of backends) {
+        const objectUrl = `${backend.endpoint}/${backend.bucket}/${objectKey}`;
+        try {
+          const res = await r2FetchForBackend(backend, 'HEAD', objectUrl, { timeoutMs });
+          await res.body?.cancel?.();
+          if (res.status === 200) {
+            setKnownCache(keyStr, true, backend.id);
+            return true;
+          }
+          if (res.status !== 404) {
+            sawTransientFailure = true;
+          }
+        } catch {
+          sawTransientFailure = true;
+        }
       }
-      return exists;
-    } catch {
+      if (!sawTransientFailure) {
+        setKnownCache(keyStr, false, null);
+      }
       return false;
     } finally {
       if (r2InFlightChecks.get(keyStr) === job) {
@@ -337,43 +453,77 @@ function parseListObjectsXml(xmlText = '') {
   return { objects, isTruncated, nextToken };
 }
 
-export async function pruneR2BucketIfNeeded({ force = false, protectedKey = null } = {}) {
-  if (!isR2Enabled()) return { pruned: 0, totalBytes: 0 };
-  if (r2InFlightPrune) return r2InFlightPrune;
-  const now = Date.now();
-  if (!force && now - lastR2PruneAt < R2_PRUNE_INTERVAL_MS) {
+async function listBackendObjects(backend) {
+  const allObjects = [];
+  let continuationToken = null;
+  for (let page = 0; page < 20; page++) {
+    const params = new URLSearchParams({ 'list-type': '2', prefix: 'hifi/' });
+    if (continuationToken) params.set('continuation-token', continuationToken);
+    const listUrl = `${backend.endpoint}/${backend.bucket}?${params.toString()}`;
+    const res = await r2FetchForBackend(backend, 'GET', listUrl, { timeoutMs: 10000 });
+    if (!res.ok) {
+      await res.body?.cancel?.();
+      throw new Error(`${backend.id.toUpperCase()} list failed (${res.status})`);
+    }
+    const xml = await res.text();
+    const parsed = parseListObjectsXml(xml);
+    allObjects.push(...parsed.objects);
+    if (!parsed.isTruncated || !parsed.nextToken) break;
+    continuationToken = parsed.nextToken;
+  }
+  const totalBytes = allObjects.reduce((sum, item) => sum + item.size, 0);
+  backendUsageCache[backend.id] = { totalBytes, ts: Date.now() };
+  return { objects: allObjects, totalBytes };
+}
+
+async function getBackendUsageBytes(backend, { force = false } = {}) {
+  if (!backend?.enabled) return { ok: false, totalBytes: 0 };
+  const cached = backendUsageCache[backend.id];
+  if (!force && cached && cached.totalBytes !== null && Date.now() - cached.ts < USAGE_CACHE_TTL_MS) {
+    return { ok: true, totalBytes: cached.totalBytes };
+  }
+  try {
+    const { totalBytes } = await listBackendObjects(backend);
+    return { ok: true, totalBytes };
+  } catch {
+    if (cached && cached.totalBytes !== null) {
+      return { ok: true, totalBytes: cached.totalBytes };
+    }
+    return { ok: false, totalBytes: 0 };
+  }
+}
+
+export async function pruneR2BucketIfNeeded({
+  force = false,
+  protectedKey = null,
+  backendId = null,
+  reserveBytes = 0,
+} = {}) {
+  const backend = getBackendById(backendId);
+  if (!backend?.enabled) return { pruned: 0, totalBytes: 0 };
+  // Never auto-delete from Tier-3 Cloudflare R2 when Altare S3 is configured unless explicitly requested
+  if (backend.id === 'r2' && getStorageBackendsConfig().s3.enabled && !(backendId === 'r2' && force)) {
     return { pruned: 0, skipped: true };
   }
-  lastR2PruneAt = now;
 
-  r2InFlightPrune = (async () => {
+  if (inFlightPruneByBackend[backend.id]) return inFlightPruneByBackend[backend.id];
+  const now = Date.now();
+  if (!force && now - lastPruneAtByBackend[backend.id] < R2_PRUNE_INTERVAL_MS) {
+    return { pruned: 0, skipped: true };
+  }
+  lastPruneAtByBackend[backend.id] = now;
+
+  const job = (async () => {
     if (!force) {
       await waitWhileR2Deferred(15000, 1000);
     }
 
-    const { endpoint, bucket, maxBytes } = getR2Config();
-    const allObjects = [];
-    let continuationToken = null;
-
-    for (let page = 0; page < 20; page++) {
-      const params = new URLSearchParams({ 'list-type': '2', prefix: 'hifi/' });
-      if (continuationToken) params.set('continuation-token', continuationToken);
-      const listUrl = `${endpoint}/${bucket}?${params.toString()}`;
-      const res = await r2Fetch('GET', listUrl, { timeoutMs: 10000 });
-      if (!res.ok) {
-        await res.body?.cancel?.();
-        throw new Error(`R2 list failed (${res.status})`);
-      }
-      const xml = await res.text();
-      const parsed = parseListObjectsXml(xml);
-      allObjects.push(...parsed.objects);
-      if (!parsed.isTruncated || !parsed.nextToken) break;
-      continuationToken = parsed.nextToken;
-    }
-
-    let totalBytes = allObjects.reduce((sum, item) => sum + item.size, 0);
-    if (totalBytes <= maxBytes) {
-      uploadedBytesSincePrune = 0;
+    const { objects: allObjects, totalBytes: listedBytes } = await listBackendObjects(backend);
+    let totalBytes = listedBytes;
+    const effectiveMaxBytes = Math.max(0, backend.maxBytes - Math.max(0, reserveBytes));
+    if (totalBytes <= effectiveMaxBytes) {
+      uploadedBytesSincePruneByBackend[backend.id] = 0;
+      backendUsageCache[backend.id] = { totalBytes, ts: Date.now() };
       return { pruned: 0, totalBytes };
     }
 
@@ -381,7 +531,7 @@ export async function pruneR2BucketIfNeeded({ force = false, protectedKey = null
     let pruned = 0;
 
     for (const obj of allObjects) {
-      if (totalBytes <= maxBytes) break;
+      if (totalBytes <= effectiveMaxBytes) break;
       if (protectedKey && obj.key === protectedKey) continue;
       if (!force) {
         if (r2DeferCheck?.()) {
@@ -390,12 +540,12 @@ export async function pruneR2BucketIfNeeded({ force = false, protectedKey = null
           await unrefDelay(150);
         }
       }
-      const delUrl = `${endpoint}/${bucket}/${obj.key}`;
+      const delUrl = `${backend.endpoint}/${backend.bucket}/${obj.key}`;
       try {
-        const delRes = await r2Fetch('DELETE', delUrl, { timeoutMs: 8000 });
+        const delRes = await r2FetchForBackend(backend, 'DELETE', delUrl, { timeoutMs: 8000 });
         await delRes.body?.cancel?.();
         if (delRes.ok || delRes.status === 204 || delRes.status === 404) {
-          totalBytes -= obj.size;
+          totalBytes = Math.max(0, totalBytes - obj.size);
           pruned += 1;
           const trackId = obj.key.replace(/^hifi\//, '').replace(/\.flac$/i, '');
           r2KnownCache.delete(trackId);
@@ -403,19 +553,28 @@ export async function pruneR2BucketIfNeeded({ force = false, protectedKey = null
       } catch {}
     }
 
-    uploadedBytesSincePrune = 0;
+    uploadedBytesSincePruneByBackend[backend.id] = 0;
+    backendUsageCache[backend.id] = { totalBytes, ts: Date.now() };
     return { pruned, totalBytes };
   })();
 
+  inFlightPruneByBackend[backend.id] = job;
   try {
-    return await r2InFlightPrune;
+    return await job;
   } finally {
-    r2InFlightPrune = null;
+    if (inFlightPruneByBackend[backend.id] === job) {
+      inFlightPruneByBackend[backend.id] = null;
+    }
   }
 }
 
-export async function uploadFileToR2(trackId, filePath, { forcePrune = false, forceUpload = false } = {}) {
-  if (!isR2Enabled() || !trackId || !filePath) return false;
+export async function uploadFileToR2(
+  trackId,
+  filePath,
+  { forcePrune = false, forceUpload = false, backendId = null, skipAutoPrune = false } = {}
+) {
+  const backend = getBackendById(backendId);
+  if (!backend?.enabled || !trackId || !filePath) return false;
   const keyStr = String(trackId);
   if (!forceUpload && hasKnownR2Track(keyStr)) return true;
   if (r2InFlightUploads.has(keyStr)) {
@@ -430,13 +589,12 @@ export async function uploadFileToR2(trackId, filePath, { forcePrune = false, fo
       const stat = await fs.promises.stat(filePath);
       if (!stat.isFile() || stat.size <= 0) return false;
 
-      const { endpoint, bucket } = getR2Config();
       const objectKey = getR2ObjectKey(keyStr);
-      const objectUrl = `${endpoint}/${bucket}/${objectKey}`;
+      const objectUrl = `${backend.endpoint}/${backend.bucket}/${objectKey}`;
       fileStream = fs.createReadStream(filePath);
       const bodyStream = Readable.toWeb(fileStream);
 
-      const res = await r2Fetch('PUT', objectUrl, {
+      const res = await r2FetchForBackend(backend, 'PUT', objectUrl, {
         headers: {
           'Content-Length': String(stat.size),
           'Content-Type': 'audio/flac',
@@ -449,12 +607,18 @@ export async function uploadFileToR2(trackId, filePath, { forcePrune = false, fo
       await res.body?.cancel?.();
       if (!res.ok) return false;
 
-      setKnownCache(keyStr, true);
-      uploadedBytesSincePrune += stat.size;
-      pruneR2BucketIfNeeded({
-        force: forcePrune || uploadedBytesSincePrune >= 100 * 1024 * 1024,
-        protectedKey: objectKey,
-      }).catch(() => {});
+      setKnownCache(keyStr, true, backend.id);
+      if (backendUsageCache[backend.id]?.totalBytes !== null) {
+        backendUsageCache[backend.id].totalBytes += stat.size;
+      }
+      if (!skipAutoPrune) {
+        uploadedBytesSincePruneByBackend[backend.id] += stat.size;
+        pruneR2BucketIfNeeded({
+          force: forcePrune || uploadedBytesSincePruneByBackend[backend.id] >= 100 * 1024 * 1024,
+          protectedKey: objectKey,
+          backendId: backend.id,
+        }).catch(() => {});
+      }
       return true;
     } catch {
       return false;
@@ -473,6 +637,50 @@ export async function uploadFileToR2(trackId, filePath, { forcePrune = false, fo
 
   r2InFlightUploads.set(keyStr, job);
   return job;
+}
+
+/**
+ * Spill an evicted local disk track to remote storage following tier priority:
+ * 1. Server Disk (caller evicts once full) -> 2. Altare U3 S3 -> 3. Cloudflare R2 (only if under quota; never auto-pruned).
+ */
+export async function spillFileToRemoteStorage(trackId, filePath) {
+  if (!isR2Enabled() || !trackId || !filePath) return false;
+  if (hasKnownR2Track(trackId) || (await checkR2ObjectExists(trackId).catch(() => false))) {
+    return true;
+  }
+
+  let stat;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch {
+    return false;
+  }
+  if (!stat?.isFile() || stat.size <= 0) return false;
+
+  const { s3, r2 } = getStorageBackendsConfig();
+  if (s3.enabled) {
+    const s3Usage = await getBackendUsageBytes(s3);
+    if (!s3Usage.ok || s3Usage.totalBytes + stat.size <= s3.maxBytes) {
+      return uploadFileToR2(trackId, filePath, { backendId: 's3', forcePrune: false });
+    }
+    if (r2.enabled) {
+      const r2Usage = await getBackendUsageBytes(r2);
+      if (r2Usage.ok && r2Usage.totalBytes + stat.size <= r2.maxBytes) {
+        return uploadFileToR2(trackId, filePath, { backendId: 'r2', skipAutoPrune: true });
+      }
+    }
+    await pruneR2BucketIfNeeded({
+      backendId: 's3',
+      force: true,
+      reserveBytes: stat.size,
+    }).catch(() => {});
+    return uploadFileToR2(trackId, filePath, { backendId: 's3', forcePrune: false });
+  }
+
+  if (r2.enabled) {
+    return uploadFileToR2(trackId, filePath, { backendId: 'r2', forcePrune: false });
+  }
+  return false;
 }
 
 async function drainR2UploadQueue() {
@@ -535,7 +743,12 @@ export function resetR2CacheStateForTest() {
   r2ProtectedFilePaths.clear();
   r2UploadDrainRunning = false;
   r2DeferCheck = null;
-  lastR2PruneAt = 0;
-  r2InFlightPrune = null;
-  uploadedBytesSincePrune = 0;
+  lastPruneAtByBackend.s3 = 0;
+  lastPruneAtByBackend.r2 = 0;
+  inFlightPruneByBackend.s3 = null;
+  inFlightPruneByBackend.r2 = null;
+  uploadedBytesSincePruneByBackend.s3 = 0;
+  uploadedBytesSincePruneByBackend.r2 = 0;
+  backendUsageCache.s3 = { totalBytes: null, ts: 0 };
+  backendUsageCache.r2 = { totalBytes: null, ts: 0 };
 }

@@ -13,11 +13,11 @@ import {
   buildSignedR2GetRequest,
   markR2TrackMissing,
   pruneR2BucketIfNeeded,
-  uploadFileToR2,
+  spillFileToRemoteStorage,
   enqueueR2Upload,
   isFileProtectedByR2,
   setR2BackgroundDeferCheck,
-  getR2StorageStatus,
+  getTieredStorageStatus,
 } from './r2Cache.js';
 import { stripLatinDiacritics, parseMultilingualMetadata } from './scriptUtils.js';
 import {
@@ -662,11 +662,8 @@ async function pruneHifiCache(protectedFilePath) {
         }
         if (overflowOnly) {
           const evictedTrackId = path.basename(f.fullPath, '.flac');
-          if (evictedTrackId && !hasKnownR2Track(evictedTrackId)) {
-            const alreadyInS3 = await checkR2ObjectExists(evictedTrackId).catch(() => false);
-            if (!alreadyInS3) {
-              await uploadFileToR2(evictedTrackId, f.fullPath, { forcePrune: false }).catch(() => false);
-            }
+          if (evictedTrackId) {
+            await spillFileToRemoteStorage(evictedTrackId, f.fullPath).catch(() => false);
           }
         }
         try {
@@ -691,10 +688,7 @@ loadDirectUrlsFromDisk();
 loadResolvedTracksFromDisk();
 
 export function getStorageCacheSummary() {
-  return {
-    diskMaxCacheMb: Math.round(MAX_HIFI_CACHE_BYTES / (1024 * 1024)),
-    s3: getR2StorageStatus(),
-  };
+  return getTieredStorageStatus(Math.round(MAX_HIFI_CACHE_BYTES / (1024 * 1024)));
 }
 
 export function scheduleStartupCacheMaintenance() {
