@@ -7,14 +7,17 @@ import { CHROME_130_UA, decodeHtmlEntities, fetchWithTimeout } from './http.js';
 import { detachString } from './runtimeLimits.js';
 import {
   isR2Enabled,
+  isR2OverflowOnly,
   hasKnownR2Track,
   checkR2ObjectExists,
   buildSignedR2GetRequest,
   markR2TrackMissing,
   pruneR2BucketIfNeeded,
+  uploadFileToR2,
   enqueueR2Upload,
   isFileProtectedByR2,
   setR2BackgroundDeferCheck,
+  getR2StorageStatus,
 } from './r2Cache.js';
 import { stripLatinDiacritics, parseMultilingualMetadata } from './scriptUtils.js';
 import {
@@ -627,16 +630,44 @@ async function pruneHifiCache(protectedFilePath) {
           files.push({ fullPath, size: st.size, mtimeMs: st.mtimeMs });
         } catch {}
       }
-      if (totalBytes <= MAX_HIFI_CACHE_BYTES) return;
+      let effectiveMaxBytes = MAX_HIFI_CACHE_BYTES;
+      if (typeof fs.promises.statfs === 'function') {
+        try {
+          const stats = await fs.promises.statfs(HIFI_CACHE_DIR);
+          const blockSize = Number(stats.frsize || stats.bsize || 0);
+          const availBlocks = Number(stats.bavail ?? stats.bfree ?? 0);
+          if (blockSize > 0 && availBlocks >= 0) {
+            const availBytes = availBlocks * blockSize;
+            if (availBytes < MIN_FREE_DISK_BYTES) {
+              const deficit = MIN_FREE_DISK_BYTES - availBytes;
+              effectiveMaxBytes = Math.min(
+                effectiveMaxBytes,
+                Math.max(50 * 1024 * 1024, totalBytes - deficit)
+              );
+            }
+          }
+        } catch {}
+      }
+      if (totalBytes <= effectiveMaxBytes) return;
       files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const overflowOnly = isR2OverflowOnly();
       for (const f of files) {
-        if (totalBytes <= MAX_HIFI_CACHE_BYTES) break;
+        if (totalBytes <= effectiveMaxBytes) break;
         if (
           f.fullPath === protectedFilePath ||
           (activeFileReaders.get(f.fullPath) || 0) > 0 ||
           isFileProtectedByR2(f.fullPath)
         ) {
           continue;
+        }
+        if (overflowOnly) {
+          const evictedTrackId = path.basename(f.fullPath, '.flac');
+          if (evictedTrackId && !hasKnownR2Track(evictedTrackId)) {
+            const alreadyInS3 = await checkR2ObjectExists(evictedTrackId).catch(() => false);
+            if (!alreadyInS3) {
+              await uploadFileToR2(evictedTrackId, f.fullPath, { forcePrune: false }).catch(() => false);
+            }
+          }
         }
         try {
           await fs.promises.unlink(f.fullPath);
@@ -658,6 +689,13 @@ async function pruneHifiCache(protectedFilePath) {
 
 loadDirectUrlsFromDisk();
 loadResolvedTracksFromDisk();
+
+export function getStorageCacheSummary() {
+  return {
+    diskMaxCacheMb: Math.round(MAX_HIFI_CACHE_BYTES / (1024 * 1024)),
+    s3: getR2StorageStatus(),
+  };
+}
 
 export function scheduleStartupCacheMaintenance() {
   const timer = setTimeout(() => {
@@ -3018,7 +3056,7 @@ async function finalizePartFile(coord) {
     await fs.promises.rename(coord.partPath, coord.finalFilePath);
     finishReady();
     await pruneHifiCache(coord.finalFilePath);
-    if (!coord.fromR2 && isR2Enabled() && !hasKnownR2Track(coord.trackId)) {
+    if (!coord.fromR2 && isR2Enabled() && !isR2OverflowOnly() && !hasKnownR2Track(coord.trackId)) {
       enqueueR2Upload(coord.trackId, coord.finalFilePath).catch(() => {});
     }
     return coord.finalFilePath;
@@ -3026,7 +3064,7 @@ async function finalizePartFile(coord) {
     if (err?.code === 'ENOENT' && fs.existsSync(coord.finalFilePath)) {
       finishReady();
       await pruneHifiCache(coord.finalFilePath);
-      if (!coord.fromR2 && isR2Enabled() && !hasKnownR2Track(coord.trackId)) {
+      if (!coord.fromR2 && isR2Enabled() && !isR2OverflowOnly() && !hasKnownR2Track(coord.trackId)) {
         enqueueR2Upload(coord.trackId, coord.finalFilePath).catch(() => {});
       }
       return coord.finalFilePath;
@@ -3896,7 +3934,7 @@ export async function handleHifiStream(req, res) {
     if (fs.existsSync(filePath)) {
       if (isValidCachedFlacFile(filePath)) {
         touchCachedFileMtime(filePath);
-        if (isR2Enabled() && !hasKnownR2Track(trackId)) {
+        if (isR2Enabled() && !isR2OverflowOnly() && !hasKnownR2Track(trackId)) {
           checkR2ObjectExists(trackId)
             .then((exists) => {
               if (!exists) return enqueueR2Upload(trackId, filePath);

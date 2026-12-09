@@ -19,6 +19,8 @@ import {
     enqueueR2Upload,
     setR2BackgroundDeferCheck,
     isFileProtectedByR2,
+    isR2OverflowOnly,
+    getR2StorageStatus,
     resetR2CacheStateForTest,
 } from './r2Cache.js';
 
@@ -29,6 +31,21 @@ const R2_ENV_KEYS = [
     'R2_SECRET_ACCESS_KEY',
     'R2_PUBLIC_URL',
     'R2_MAX_CACHE_MB',
+    'R2_OVERFLOW_ONLY',
+    'R2_CACHE_MODE',
+    'R2_REGION',
+    'S3_ENDPOINT',
+    'S3_BUCKET',
+    'S3_REGION',
+    'S3_ACCESS_KEY_ID',
+    'S3_SECRET_ACCESS_KEY',
+    'S3_PUBLIC_URL',
+    'S3_MAX_CACHE_MB',
+    'S3_OVERFLOW_ONLY',
+    'S3_CACHE_MODE',
+    'AWS_ACCESS_KEY_ID',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_REGION',
 ];
 
 function snapshotEnv() {
@@ -314,6 +331,50 @@ test('r2Cache enqueueR2Upload serializes uploads, respects defer check, protects
     } finally {
         await new Promise((resolve) => server.close(resolve));
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+        resetR2CacheStateForTest();
+        restoreEnv(savedEnv);
+    }
+});
+
+test('Altare U3 / S3 config defaults to 9500 MB quota, overflow-only mode without public URL, and path-style signing', () => {
+    const savedEnv = snapshotEnv();
+    resetR2CacheStateForTest();
+    try {
+        for (const k of R2_ENV_KEYS) delete process.env[k];
+        process.env.S3_ENDPOINT = 'https://u3.altare.global/';
+        process.env.S3_BUCKET = 'flac-storage';
+        process.env.S3_REGION = 'auto';
+        process.env.AWS_ACCESS_KEY_ID = 'u3-key-id';
+        process.env.AWS_SECRET_ACCESS_KEY = 'u3-secret-key';
+
+        assert.equal(isR2Enabled(), true);
+        assert.equal(isR2OverflowOnly(), true);
+
+        const cfg = getR2Config();
+        assert.equal(cfg.endpoint, 'https://u3.altare.global');
+        assert.equal(cfg.bucket, 'flac-storage');
+        assert.equal(cfg.region, 'auto');
+        assert.equal(cfg.accessKeyId, 'u3-key-id');
+        assert.equal(cfg.secretAccessKey, 'u3-secret-key');
+        assert.equal(cfg.maxBytes, 9500 * 1024 * 1024);
+        assert.equal(cfg.overflowOnly, true);
+
+        const status = getR2StorageStatus();
+        assert.deepEqual(status, {
+            enabled: true,
+            mode: 'overflow',
+            bucket: 'flac-storage',
+            maxCacheMb: 9500,
+        });
+
+        const signed = buildSignedR2GetRequest('wyy_1923486906');
+        assert.equal(signed.url, 'https://u3.altare.global/flac-storage/hifi/wyy_1923486906.flac');
+        assert.match(signed.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=u3-key-id\/\d{8}\/auto\/s3\/aws4_request/);
+
+        process.env.S3_MAX_CACHE_MB = '9216';
+        assert.equal(getR2Config().maxBytes, 9216 * 1024 * 1024);
+        assert.equal(getR2StorageStatus().maxCacheMb, 9216);
+    } finally {
         resetR2CacheStateForTest();
         restoreEnv(savedEnv);
     }

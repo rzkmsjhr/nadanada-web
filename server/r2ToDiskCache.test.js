@@ -69,6 +69,21 @@ const ENV_KEYS = [
   'R2_SECRET_ACCESS_KEY',
   'R2_PUBLIC_URL',
   'R2_MAX_CACHE_MB',
+  'R2_OVERFLOW_ONLY',
+  'R2_CACHE_MODE',
+  'R2_REGION',
+  'S3_ENDPOINT',
+  'S3_BUCKET',
+  'S3_REGION',
+  'S3_ACCESS_KEY_ID',
+  'S3_SECRET_ACCESS_KEY',
+  'S3_PUBLIC_URL',
+  'S3_MAX_CACHE_MB',
+  'S3_OVERFLOW_ONLY',
+  'S3_CACHE_MODE',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_REGION',
 ];
 
 function snapshotEnv() {
@@ -352,6 +367,214 @@ test('R2 hit downloads to local disk, serves directly without 302 or upstream re
   } finally {
     await Promise.all([
       new Promise((r) => r2Server.close(r)),
+      new Promise((r) => upstreamServer.close(r)),
+    ]);
+    try { fs.rmSync(tmpCacheDir, { recursive: true, force: true }); } catch {}
+    restoreEnv(savedEnv);
+  }
+});
+
+test('S3 overflow mode skips uploads while disk has room, spills evicted files to S3 on disk full, enforces S3 quota, and restores spilled tracks', async () => {
+  const savedEnv = snapshotEnv();
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-s3overflow-'));
+
+  const payloadTrack = makeValidFlacPayload(0x61, 300 * 1024);
+  const s3Objects = new Map([
+    [
+      'hifi/kuwo_bucket_oldest.flac',
+      { body: Buffer.from('fLaC' + 'x'.repeat(256)), reportedSize: 52 * 1024 * 1024, lastModified: '2026-01-01T00:00:00.000Z' },
+    ],
+  ]);
+  const s3PutKeys = [];
+  const s3DeletedKeys = [];
+  let s3GetCount = 0;
+  let upstreamHits = 0;
+
+  const s3Server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && reqUrl.searchParams.get('list-type') === '2') {
+      const contents = [...s3Objects.entries()]
+        .map(
+          ([key, meta]) => `
+            <Contents>
+              <Key>${key}</Key>
+              <LastModified>${meta.lastModified}</LastModified>
+              <Size>${meta.reportedSize}</Size>
+            </Contents>`
+        )
+        .join('');
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      res.end(
+        `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`
+      );
+      return;
+    }
+
+    const prefix = '/flac-storage/';
+    const key = reqUrl.pathname.startsWith(prefix)
+      ? decodeURIComponent(reqUrl.pathname.slice(prefix.length))
+      : '';
+
+    if (req.method === 'HEAD' && key) {
+      const item = s3Objects.get(key);
+      if (item) res.writeHead(200, { 'Content-Length': String(item.body.length) });
+      else res.writeHead(404);
+      res.end();
+      return;
+    }
+
+    if (req.method === 'PUT' && key) {
+      s3PutKeys.push(key);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        s3Objects.set(key, {
+          body: buf,
+          reportedSize: buf.length,
+          lastModified: new Date().toISOString(),
+        });
+        res.writeHead(200);
+        res.end();
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && key) {
+      s3GetCount += 1;
+      const item = s3Objects.get(key);
+      if (!item) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'audio/flac', 'Content-Length': String(item.body.length) });
+      res.end(item.body);
+      return;
+    }
+
+    if (req.method === 'DELETE' && key) {
+      s3DeletedKeys.push(key);
+      s3Objects.delete(key);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const upstreamServer = http.createServer((_req, res) => {
+    upstreamHits += 1;
+    res.writeHead(200, { 'Content-Type': 'audio/flac', 'Content-Length': String(payloadTrack.length) });
+    res.end(payloadTrack);
+  });
+
+  await Promise.all([
+    new Promise((r) => s3Server.listen(0, '127.0.0.1', r)),
+    new Promise((r) => upstreamServer.listen(0, '127.0.0.1', r)),
+  ]);
+
+  try {
+    const s3Port = s3Server.address().port;
+    const upstreamPort = upstreamServer.address().port;
+
+    for (const k of ENV_KEYS) delete process.env[k];
+    process.env.HIFI_CACHE_DIR = tmpCacheDir;
+    process.env.MAX_HIFI_CACHE_MB = '50';
+    process.env.S3_ENDPOINT = `http://127.0.0.1:${s3Port}`;
+    process.env.S3_BUCKET = 'flac-storage';
+    process.env.S3_REGION = 'auto';
+    process.env.AWS_ACCESS_KEY_ID = 'ak-u3';
+    process.env.AWS_SECRET_ACCESS_KEY = 'sk-u3';
+    process.env.S3_MAX_CACHE_MB = '50';
+
+    fs.writeFileSync(
+      path.join(tmpCacheDir, 'direct-urls.json'),
+      JSON.stringify({
+        kuwo_under_cap: { url: `http://127.0.0.1:${upstreamPort}/under.flac`, ts: Date.now() },
+        kuwo_trigger_evict: { url: `http://127.0.0.1:${upstreamPort}/trigger.flac`, ts: Date.now() },
+      })
+    );
+
+    const { resetR2CacheStateForTest, pruneR2BucketIfNeeded, isR2OverflowOnly } = await import('./r2Cache.js');
+    resetR2CacheStateForTest();
+    assert.equal(isR2OverflowOnly(), true);
+
+    const { handleHifiStream, ensureCachedFlac, getStorageCacheSummary } = await import(
+      `./hifi.js?s3overflow=${Date.now()}`
+    );
+    assert.deepEqual(getStorageCacheSummary(), {
+      diskMaxCacheMb: 50,
+      s3: { enabled: true, mode: 'overflow', bucket: 'flac-storage', maxCacheMb: 50 },
+    });
+
+    // 1. Download track while local cache is under 50 MB -> ZERO S3 uploads
+    const res1 = createMockRes();
+    await handleHifiStream(
+      Object.assign(new EventEmitter(), { query: { id: 'kuwo_under_cap' }, params: {}, headers: {} }),
+      res1
+    );
+    await res1.done;
+    await ensureCachedFlac('kuwo_under_cap');
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(s3PutKeys.length, 0, 'Must NOT upload to S3 while local disk cache is below quota');
+
+    // 2. Push local cache over 50 MB so oldest track gets evicted -> evicted track spills to S3 before unlink
+    const oldestEvictPath = path.join(tmpCacheDir, 'kuwo_evict_oldest.flac');
+    const newerKeepPath = path.join(tmpCacheDir, 'kuwo_keep_newer.flac');
+    const writeRealFlacSized = (filePath, sizeBytes, ageMs) => {
+      const fd = fs.openSync(filePath, 'w');
+      fs.writeSync(fd, Buffer.from('fLaC\x00\x00\x00\x22\x10\x00\x10\x00\x00\x00\x00\x00'));
+      fs.ftruncateSync(fd, sizeBytes);
+      fs.closeSync(fd);
+      const t = new Date(Date.now() - ageMs);
+      fs.utimesSync(filePath, t, t);
+    };
+    writeRealFlacSized(oldestEvictPath, 28 * 1024 * 1024, 180_000);
+    writeRealFlacSized(newerKeepPath, 28 * 1024 * 1024, 40_000);
+
+    const res2 = createMockRes();
+    await handleHifiStream(
+      Object.assign(new EventEmitter(), { query: { id: 'kuwo_trigger_evict' }, params: {}, headers: {} }),
+      res2
+    );
+    await res2.done;
+    await ensureCachedFlac('kuwo_trigger_evict');
+    // finalizePartFile triggers pruneHifiCache + S3 spill upload immediately after signaling completion
+    for (let i = 0; i < 60 && (fs.existsSync(oldestEvictPath) || s3PutKeys.length === 0); i++) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+
+    assert.equal(fs.existsSync(oldestEvictPath), false, 'Oldest local file must be evicted once disk > 50 MB');
+    assert.equal(fs.existsSync(newerKeepPath), true, 'Newer local file must remain on disk');
+    assert.deepEqual(
+      s3PutKeys,
+      ['hifi/kuwo_evict_oldest.flac'],
+      'Only the evicted local track should spill to S3, not newly played tracks'
+    );
+
+    // 3. Enforce S3 50 MB quota pruning -> oldest pre-existing S3 object deleted while spilled track survives
+    await pruneR2BucketIfNeeded({ force: true, protectedKey: 'hifi/kuwo_evict_oldest.flac' });
+    assert.deepEqual(s3DeletedKeys, ['hifi/kuwo_bucket_oldest.flac']);
+    assert.equal(s3Objects.has('hifi/kuwo_evict_oldest.flac'), true);
+
+    // 4. Request the spilled track -> restored seamlessly from S3 with 0 additional upstream requests
+    const upstreamBeforeRestore = upstreamHits;
+    const res3 = createMockRes();
+    await handleHifiStream(
+      Object.assign(new EventEmitter(), { query: { id: 'kuwo_evict_oldest' }, params: {}, headers: {} }),
+      res3
+    );
+    const body3 = await res3.done;
+    assert.equal(res3.statusCode, 200);
+    assert.equal(body3.subarray(0, 4).toString('ascii'), 'fLaC');
+    assert.equal(upstreamHits, upstreamBeforeRestore);
+    assert.equal(s3GetCount, 1);
+  } finally {
+    await Promise.all([
+      new Promise((r) => s3Server.close(r)),
       new Promise((r) => upstreamServer.close(r)),
     ]);
     try { fs.rmSync(tmpCacheDir, { recursive: true, force: true }); } catch {}

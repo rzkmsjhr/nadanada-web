@@ -30,6 +30,7 @@ import {
   scheduleStartupCacheMaintenance,
   checkFlacProvidersHealth,
   getFlacProviderHealthSnapshot,
+  getStorageCacheSummary,
 } from './server/hifi.js';
 import { CHROME_130_UA, fetchWithTimeout } from './server/http.js';
 import { detectVisitorRegion } from './server/visitorGeo.js';
@@ -109,6 +110,7 @@ app.get('/api/health', (_req, res) => {
     service: 'mysongs',
     node: process.version,
     hifiPrimaryProvider: getFlacProviderHealthSnapshot().primaryProvider,
+    storage: getStorageCacheSummary(),
   });
 });
 
