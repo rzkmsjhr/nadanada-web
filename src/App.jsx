@@ -534,6 +534,16 @@ export default function App() {
   const connection = useConnectionStatus();
   const albumCacheForPlayerRef = useRef({});
 
+  useEffect(() => {
+    api.checkHifiHealth().catch(() => null);
+    if (typeof window === 'undefined') return undefined;
+    const onOnline = () => {
+      api.checkHifiHealth().catch(() => null);
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
   const player = useWebPlayer({
     currentSong: currentAudioSong,
     nextSong: nextAudioSong,

@@ -373,6 +373,70 @@ function hasHealthyNeteaseDirectUrlProvider() {
   return !isQijieyaInCooldown() || !isGdStudioInCooldown();
 }
 
+const PROVIDER_HEALTH_MIN_INTERVAL_MS = 30_000;
+const HEALTH_CHECK_CANARY_QUERY = 'Coldplay Yellow';
+const HEALTH_CHECK_CANARY_NETEASE_ID = '17177324';
+const HEALTH_CHECK_CANARY_DUR_SECS = 267;
+const HEALTH_PROVIDER_TIE_ORDER = ['kuwo', 'netease_direct', 'wyy', 'monochrome'];
+
+const providerHealthState = {
+  primaryProvider: null,
+  preferredNeteaseUrlProvider: 'qijieya',
+  checkedAt: 0,
+  providers: {},
+};
+let providerHealthInFlight = null;
+
+function setHiCnCooldown(platform, type = 'search') {
+  const st = getHiCnPlatformState(platform);
+  const until = Date.now() + HICN_PLATFORM_COOLDOWN_MS[0];
+  if (type === 'getUrl') {
+    st.getUrlFailCount = Math.max(st.getUrlFailCount, 2);
+    if (st.getUrlCooldownUntil < until) st.getUrlCooldownUntil = until;
+  } else {
+    st.failCount = Math.max(st.failCount, 2);
+    if (st.cooldownUntil < until) st.cooldownUntil = until;
+  }
+}
+
+function isHealthProviderIdUsable(id) {
+  if (id === 'kuwo') return isHiCnUsable('kuwo');
+  if (id === 'wyy') return isHiCnUsable('wyy');
+  if (id === 'netease_direct') return hasHealthyNeteaseDirectUrlProvider();
+  if (id === 'monochrome') return isMonochromeEnabled() && !isMonochromeInCooldown();
+  return false;
+}
+
+function getActivePrimaryProvider() {
+  const configured = providerHealthState.primaryProvider;
+  if (configured && isHealthProviderIdUsable(configured)) {
+    return configured;
+  }
+  if (!providerHealthState.checkedAt) return null;
+  const candidates = HEALTH_PROVIDER_TIE_ORDER.filter(
+    (id) => providerHealthState.providers?.[id]?.healthy && isHealthProviderIdUsable(id)
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const msA = Number(providerHealthState.providers?.[a]?.ms);
+    const msB = Number(providerHealthState.providers?.[b]?.ms);
+    const diff = (Number.isFinite(msA) ? msA : Infinity) - (Number.isFinite(msB) ? msB : Infinity);
+    if (diff !== 0) return diff;
+    return HEALTH_PROVIDER_TIE_ORDER.indexOf(a) - HEALTH_PROVIDER_TIE_ORDER.indexOf(b);
+  });
+  return candidates[0];
+}
+
+export function getFlacProviderHealthSnapshot() {
+  return {
+    primaryProvider: getActivePrimaryProvider(),
+    configuredPrimary: providerHealthState.primaryProvider,
+    preferredNeteaseUrlProvider: providerHealthState.preferredNeteaseUrlProvider,
+    checkedAt: providerHealthState.checkedAt,
+    providers: { ...providerHealthState.providers },
+  };
+}
+
 export function getProviderCircuitState() {
   return {
     monochrome: { ...monochromePoolState },
@@ -410,6 +474,11 @@ export function resetProviderCircuitStateForTest() {
   inFlightServerResolves.clear();
   monochromeReleaseCache.clear();
   monochromeReleaseInFlight.clear();
+  providerHealthState.primaryProvider = null;
+  providerHealthState.preferredNeteaseUrlProvider = 'qijieya';
+  providerHealthState.checkedAt = 0;
+  providerHealthState.providers = {};
+  providerHealthInFlight = null;
 }
 
 function setBoundedMapEntry(map, key, val, maxEntries) {
@@ -915,8 +984,8 @@ function hasPlayableBacking(trackId) {
   return Boolean(entry && Date.now() - entry.ts < DIRECT_URL_TTL_MS && isValidKuwoFlacUrl(entry.url));
 }
 
-async function searchHiCnPlatform(platform, query, size = 12) {
-  if (isHiCnInCooldown(platform)) {
+async function searchHiCnPlatform(platform, query, size = 12, { bypassCooldown = false } = {}) {
+  if (!bypassCooldown && isHiCnInCooldown(platform)) {
     return {
       ok: false,
       list: [],
@@ -1095,8 +1164,8 @@ async function hydrateKuwoRawCandidates(rawList, qualified) {
   return changed;
 }
 
-async function getHiCnFlacUrl(platform, candidate, expectedDurSecs = 0) {
-  if (isHiCnGetUrlInCooldown(platform)) {
+async function getHiCnFlacUrl(platform, candidate, expectedDurSecs = 0, { bypassCooldown = false } = {}) {
+  if (!bypassCooldown && isHiCnGetUrlInCooldown(platform)) {
     return {
       ok: false,
       url: null,
@@ -1264,8 +1333,8 @@ export function validateQijieyaFlacRedirect(locationUrl = '') {
   return { ok: true, url, reason: null };
 }
 
-async function getQijieyaFlacUrl(songId) {
-  if (isQijieyaInCooldown()) {
+async function getQijieyaFlacUrl(songId, { bypassCooldown = false } = {}) {
+  if (!bypassCooldown && isQijieyaInCooldown()) {
     return { ok: false, url: null, transient: true, reason: 'Qijieya in cooldown', skippedByBreaker: true };
   }
   try {
@@ -1316,8 +1385,8 @@ async function getQijieyaFlacUrl(songId) {
   }
 }
 
-async function searchVkeysNetease(query, limit = 10) {
-  if (isVkeysInCooldown()) {
+async function searchVkeysNetease(query, limit = 10, { bypassCooldown = false } = {}) {
+  if (!bypassCooldown && isVkeysInCooldown()) {
     return { ok: false, list: [], skippedByBreaker: true };
   }
   try {
@@ -1359,8 +1428,8 @@ async function searchVkeysNetease(query, limit = 10) {
   }
 }
 
-async function searchNeteaseCloudSearch(query, limit = 10) {
-  if (isNeteaseCloudSearchInCooldown()) {
+async function searchNeteaseCloudSearch(query, limit = 10, { bypassCooldown = false } = {}) {
+  if (!bypassCooldown && isNeteaseCloudSearchInCooldown()) {
     return { ok: false, list: [], skippedByBreaker: true };
   }
   try {
@@ -1496,8 +1565,8 @@ async function fetchNeteaseSongDetails(ids = []) {
   return detailMap;
 }
 
-async function getGdStudioFlacUrl(songId, expectedDurSecs = 0) {
-  if (isGdStudioInCooldown()) {
+async function getGdStudioFlacUrl(songId, expectedDurSecs = 0, { bypassCooldown = false } = {}) {
+  if (!bypassCooldown && isGdStudioInCooldown()) {
     return { ok: false, url: null, transient: true, reason: 'GDStudio in cooldown', skippedByBreaker: true };
   }
   try {
@@ -1555,7 +1624,7 @@ async function getGdStudioFlacUrl(songId, expectedDurSecs = 0) {
  * Verifies real fLaC magic bytes, non-MP3 content-type, and >= 250KB file size
  * WITHOUT downloading the full 30-50 MB FLAC file into Altare RAM/disk.
  */
-async function probeUpstreamFlacStream(trackId, directUrl = null) {
+async function probeUpstreamFlacStream(trackId, directUrl = null, { bypassCooldown = false } = {}) {
   const cachedPath = getCacheFilePath(trackId);
   if (fs.existsSync(cachedPath) && isValidCachedFlacFile(cachedPath)) {
     return { ok: true, isCached: true, transient: false };
@@ -1572,8 +1641,10 @@ async function probeUpstreamFlacStream(trackId, directUrl = null) {
 
   if (isMonochrome) {
     if (!isMonochromeEnabled()) return { ok: false, isCached: false, transient: false };
-    const avail = await waitForMonochromeAvailability();
-    if (!avail) return { ok: false, isCached: false, transient: true };
+    if (!bypassCooldown) {
+      const avail = await waitForMonochromeAvailability();
+      if (!avail) return { ok: false, isCached: false, transient: true };
+    }
     await paceMonochromeRequest();
   }
 
@@ -1664,12 +1735,14 @@ async function probeUpstreamFlacStream(trackId, directUrl = null) {
   }
 }
 
-async function fetchMonochromeRaw(query) {
+async function fetchMonochromeRaw(query, { bypassCooldown = false } = {}) {
   if (!isMonochromeEnabled()) {
     return { ok: false, data: null, error: 'Monochrome disabled', skippedByBreaker: true };
   }
-  const avail = await waitForMonochromeAvailability();
-  if (!avail) return { ok: false, data: null, error: 'Monochrome in cooldown', skippedByBreaker: true };
+  if (!bypassCooldown) {
+    const avail = await waitForMonochromeAvailability();
+    if (!avail) return { ok: false, data: null, error: 'Monochrome in cooldown', skippedByBreaker: true };
+  }
   await paceMonochromeRequest();
   try {
     const res = await fetchWithTimeout(
@@ -1696,6 +1769,205 @@ async function fetchMonochromeRaw(query) {
       error: err?.message || 'Monochrome search error',
       skippedByBreaker: false,
     };
+  }
+}
+
+async function probeHiCnHealth(platform) {
+  const t0 = Date.now();
+  const searchRes = await searchHiCnPlatform(platform, HEALTH_CHECK_CANARY_QUERY, 5, {
+    bypassCooldown: true,
+  });
+  if (!searchRes.ok) {
+    setHiCnCooldown(platform, 'search');
+    return {
+      healthy: false,
+      ms: Date.now() - t0,
+      reason: searchRes.error || `${platform} search failed`,
+    };
+  }
+  const flacCand = (searchRes.list || []).find((item) =>
+    (item?.minfo || []).some((m) => String(m?.format || '').toLowerCase() === 'flac')
+  );
+  if (!flacCand) {
+    return {
+      healthy: false,
+      ms: Date.now() - t0,
+      reason: `No FLAC candidate returned by ${platform}`,
+    };
+  }
+  const urlRes = await getHiCnFlacUrl(platform, flacCand, HEALTH_CHECK_CANARY_DUR_SECS, {
+    bypassCooldown: true,
+  });
+  if (!urlRes.ok) {
+    setHiCnCooldown(platform, 'getUrl');
+    return {
+      healthy: false,
+      ms: Date.now() - t0,
+      reason: urlRes.reason || `${platform} getUrl failed`,
+    };
+  }
+  recordHiCnSuccess(platform);
+  recordHiCnGetUrlSuccess(platform);
+  return { healthy: true, ms: Date.now() - t0, reason: null };
+}
+
+async function probeNeteaseDirectHealth() {
+  const t0 = Date.now();
+  const runSearchProbe = async () => {
+    const s0 = Date.now();
+    let res = await searchVkeysNetease(HEALTH_CHECK_CANARY_QUERY, 3, { bypassCooldown: true });
+    if (!res.ok || res.list.length === 0) {
+      const cs = await searchNeteaseCloudSearch(HEALTH_CHECK_CANARY_QUERY, 3, { bypassCooldown: true });
+      if (cs.ok && cs.list.length > 0) res = cs;
+      else if (!res.ok && cs.ok) res = cs;
+    }
+    return { ok: Boolean(res.ok && res.list.length > 0), ms: Date.now() - s0 };
+  };
+  const runQijieyaProbe = async () => {
+    const p0 = Date.now();
+    const res = await getQijieyaFlacUrl(HEALTH_CHECK_CANARY_NETEASE_ID, { bypassCooldown: true });
+    return { res, ms: Date.now() - p0 };
+  };
+  const runGdStudioProbe = async () => {
+    const p0 = Date.now();
+    const res = await getGdStudioFlacUrl(
+      HEALTH_CHECK_CANARY_NETEASE_ID,
+      HEALTH_CHECK_CANARY_DUR_SECS,
+      { bypassCooldown: true }
+    );
+    return { res, ms: Date.now() - p0 };
+  };
+
+  const [searchProbe, qjProbe, gdProbe] = await Promise.all([
+    runSearchProbe(),
+    runQijieyaProbe(),
+    runGdStudioProbe(),
+  ]);
+
+  const qijieyaHealthy = Boolean(qjProbe.res?.ok);
+  const gdstudioHealthy = Boolean(gdProbe.res?.ok);
+  let urlProvider = null;
+  if (qijieyaHealthy && gdstudioHealthy) {
+    urlProvider = gdProbe.ms < qjProbe.ms ? 'gdstudio' : 'qijieya';
+  } else if (qijieyaHealthy) {
+    urlProvider = 'qijieya';
+  } else if (gdstudioHealthy) {
+    urlProvider = 'gdstudio';
+  }
+
+  const healthy = Boolean(searchProbe.ok && urlProvider);
+  const effectiveMs = healthy
+    ? searchProbe.ms + (urlProvider === 'gdstudio' ? gdProbe.ms : qjProbe.ms)
+    : Date.now() - t0;
+
+  return {
+    healthy,
+    ms: effectiveMs,
+    urlProvider,
+    searchOk: searchProbe.ok,
+    qijieya: {
+      healthy: qijieyaHealthy,
+      ms: qjProbe.ms,
+      reason: qjProbe.res?.reason || null,
+    },
+    gdstudio: {
+      healthy: gdstudioHealthy,
+      ms: gdProbe.ms,
+      reason: gdProbe.res?.reason || null,
+    },
+    reason: healthy
+      ? null
+      : !searchProbe.ok
+      ? 'NetEase search failed'
+      : 'Qijieya and GDStudio URL probes failed',
+  };
+}
+
+async function probeMonochromeHealth() {
+  if (!isMonochromeEnabled()) {
+    return { healthy: false, enabled: false, ms: 0, reason: 'Disabled' };
+  }
+  const t0 = Date.now();
+  const searchRes = await fetchMonochromeRaw(HEALTH_CHECK_CANARY_QUERY, { bypassCooldown: true });
+  const firstTrack = (searchRes.data?.tracks || [])[0];
+  const trackId = String(firstTrack?.trackId || firstTrack?.id || '').trim();
+  if (!searchRes.ok || !trackId) {
+    return {
+      healthy: false,
+      enabled: true,
+      ms: Date.now() - t0,
+      reason: searchRes.error || 'Monochrome search returned no tracks',
+    };
+  }
+  const probed = await probeUpstreamFlacStream(trackId, null, { bypassCooldown: true });
+  return {
+    healthy: Boolean(probed.ok),
+    enabled: true,
+    ms: Date.now() - t0,
+    reason: probed.ok ? null : 'Monochrome stream probe failed',
+  };
+}
+
+/**
+ * Probe all FLAC providers in parallel, update cooldowns, and promote the fastest healthy provider to primary.
+ */
+export async function checkFlacProvidersHealth({ force = false } = {}) {
+  if (providerHealthInFlight) {
+    return providerHealthInFlight;
+  }
+  if (
+    !force &&
+    providerHealthState.checkedAt > 0 &&
+    Date.now() - providerHealthState.checkedAt < PROVIDER_HEALTH_MIN_INTERVAL_MS
+  ) {
+    return {
+      ok: true,
+      cached: true,
+      ...getFlacProviderHealthSnapshot(),
+    };
+  }
+
+  const job = (async () => {
+    const [kuwo, wyy, neDirect, monochrome] = await Promise.all([
+      probeHiCnHealth('kuwo'),
+      probeHiCnHealth('wyy'),
+      probeNeteaseDirectHealth(),
+      probeMonochromeHealth(),
+    ]);
+
+    const resultsById = {
+      kuwo,
+      wyy,
+      netease_direct: neDirect,
+      monochrome,
+    };
+
+    const healthyIds = HEALTH_PROVIDER_TIE_ORDER.filter((id) => resultsById[id]?.healthy);
+    healthyIds.sort((a, b) => {
+      const diff = (resultsById[a].ms ?? Infinity) - (resultsById[b].ms ?? Infinity);
+      if (diff !== 0) return diff;
+      return HEALTH_PROVIDER_TIE_ORDER.indexOf(a) - HEALTH_PROVIDER_TIE_ORDER.indexOf(b);
+    });
+
+    providerHealthState.primaryProvider = healthyIds[0] || null;
+    providerHealthState.preferredNeteaseUrlProvider = neDirect.urlProvider || 'qijieya';
+    providerHealthState.checkedAt = Date.now();
+    providerHealthState.providers = resultsById;
+
+    return {
+      ok: true,
+      cached: false,
+      ...getFlacProviderHealthSnapshot(),
+    };
+  })();
+
+  providerHealthInFlight = job;
+  try {
+    return await job;
+  } finally {
+    if (providerHealthInFlight === job) {
+      providerHealthInFlight = null;
+    }
   }
 }
 
@@ -1863,6 +2135,13 @@ export async function resolveHifiTrack({
     }
 
     const queries = buildSearchQueries(cleanTitle, channelClean, targetAlbum, meta);
+
+    if (providerHealthInFlight) {
+      await Promise.race([
+        providerHealthInFlight.catch(() => null),
+        new Promise((resolve) => setTimeout(resolve, 1200)),
+      ]);
+    }
 
     let anyProviderSucceeded = false;
     let hadTransientError = false;
@@ -2125,53 +2404,55 @@ export async function resolveHifiTrack({
       return null;
     };
 
-    const evaluateKuwoWithHydration = async ({ prefetchTopUrl = false } = {}) => {
-      let evalRes = evaluateHiCnCandidates('kuwo', kuwoRawList, wyyRawList);
-      if (evalRes.qualified.length > 0) {
-        const sortedBefore = sortQualified([...evalRes.qualified]);
-        const topCand = sortedBefore[0]?.cand;
-        let urlPrefetchPromise = null;
-        if (
-          prefetchTopUrl &&
-          resolveMode === 'play' &&
-          topCand &&
-          !prefetchedKuwoUrls.has(topCand.rawId) &&
-          isHiCnUsable('kuwo') &&
-          String(topCand.raw?.album_id || '').trim() &&
-          String(topCand.raw?.album_id || '').trim() !== '0' &&
-          !topCand.raw?._kuwoAlbumHydrated
-        ) {
-          urlPrefetchPromise = getHiCnFlacUrl('kuwo', topCand.raw, topCand.duration || targetDur)
-            .then((res) => {
-              prefetchedKuwoUrls.set(topCand.rawId, res);
-              return res;
-            })
-            .catch(() => null);
-        }
-        const [hydratedChanged] = await Promise.all([
-          hydrateKuwoRawCandidates(kuwoRawList, evalRes.qualified),
-          urlPrefetchPromise || Promise.resolve(null),
-        ]);
-        if (hydratedChanged) {
-          evalRes = evaluateHiCnCandidates('kuwo', kuwoRawList, wyyRawList);
-        }
-      }
-      return evalRes;
-    };
-
     const earlyExitThreshold = targetAlbum ? 200 : 170;
     const passQueries = queries.slice(0, 3);
     let kuwoDegraded = !isHiCnUsable('kuwo');
     let wyyDegraded = !isHiCnUsable('wyy');
+    let qijieyaDegraded = isQijieyaInCooldown();
+    let gdstudioDegraded = isGdStudioInCooldown();
     let monoDegraded = false;
 
-    // 2. Primary Providers: Kuwo + WYY via flac.music.hi.cn (non-blocking WYY grace window when Kuwo is usable)
-    const kuwoSeen = new Set();
-    const wyySeen = new Set();
-    const kuwoRawList = [];
-    const wyyRawList = [];
+    const runHiCnSection = async (preferredPlatform = 'kuwo') => {
+      if (passQueries.length === 0) return null;
+      const kuwoSeen = new Set();
+      const wyySeen = new Set();
+      const kuwoRawList = [];
+      const wyyRawList = [];
 
-    if (passQueries.length > 0) {
+      const evaluateKuwoWithHydration = async ({ prefetchTopUrl = false } = {}) => {
+        let evalRes = evaluateHiCnCandidates('kuwo', kuwoRawList, wyyRawList);
+        if (evalRes.qualified.length > 0) {
+          const sortedBefore = sortQualified([...evalRes.qualified]);
+          const topCand = sortedBefore[0]?.cand;
+          let urlPrefetchPromise = null;
+          if (
+            prefetchTopUrl &&
+            resolveMode === 'play' &&
+            topCand &&
+            !prefetchedKuwoUrls.has(topCand.rawId) &&
+            isHiCnUsable('kuwo') &&
+            String(topCand.raw?.album_id || '').trim() &&
+            String(topCand.raw?.album_id || '').trim() !== '0' &&
+            !topCand.raw?._kuwoAlbumHydrated
+          ) {
+            urlPrefetchPromise = getHiCnFlacUrl('kuwo', topCand.raw, topCand.duration || targetDur)
+              .then((res) => {
+                prefetchedKuwoUrls.set(topCand.rawId, res);
+                return res;
+              })
+              .catch(() => null);
+          }
+          const [hydratedChanged] = await Promise.all([
+            hydrateKuwoRawCandidates(kuwoRawList, evalRes.qualified),
+            urlPrefetchPromise || Promise.resolve(null),
+          ]);
+          if (hydratedChanged) {
+            evalRes = evaluateHiCnCandidates('kuwo', kuwoRawList, wyyRawList);
+          }
+        }
+        return evalRes;
+      };
+
       const kuwoPass1Promise = isHiCnUsable('kuwo')
         ? searchHiCnPlatform('kuwo', passQueries[0], 12)
         : Promise.resolve({ ok: false, list: [], skippedByBreaker: true });
@@ -2179,105 +2460,102 @@ export async function resolveHifiTrack({
         ? searchHiCnPlatform('wyy', passQueries[0], 12)
         : Promise.resolve({ ok: false, list: [], skippedByBreaker: true });
 
-      const kuwoPass1 = await kuwoPass1Promise;
-      if (kuwoPass1.ok) {
+      const firstPlatform = preferredPlatform === 'wyy' ? 'wyy' : 'kuwo';
+      const secondPlatform = firstPlatform === 'wyy' ? 'kuwo' : 'wyy';
+      const rawMap = { kuwo: kuwoRawList, wyy: wyyRawList };
+      const seenMap = { kuwo: kuwoSeen, wyy: wyySeen };
+      const pass1PromiseMap = { kuwo: kuwoPass1Promise, wyy: wyyPass1Promise };
+
+      const firstPass1 = await pass1PromiseMap[firstPlatform];
+      if (firstPass1.ok) {
         anyProviderSucceeded = true;
-        collectHiCnRawBatch(kuwoPass1.list, kuwoRawList, kuwoSeen);
-      } else if (!isHiCnUsable('kuwo')) {
-        kuwoDegraded = true;
+        collectHiCnRawBatch(firstPass1.list, rawMap[firstPlatform], seenMap[firstPlatform]);
+      } else if (!isHiCnUsable(firstPlatform)) {
+        if (firstPlatform === 'kuwo') kuwoDegraded = true;
+        else wyyDegraded = true;
       }
 
-      // Give WYY a brief grace window if Kuwo succeeded so cross-provider oracle data can join without blocking
-      const wyyPass1Early = kuwoPass1.ok
+      const secondPass1Early = firstPass1.ok
         ? await Promise.race([
-            wyyPass1Promise,
+            pass1PromiseMap[secondPlatform],
             new Promise((resolve) => setTimeout(() => resolve(null), 600)),
           ])
-        : await wyyPass1Promise;
+        : await pass1PromiseMap[secondPlatform];
 
-      if (wyyPass1Early) {
-        if (wyyPass1Early.ok) {
+      if (secondPass1Early) {
+        if (secondPass1Early.ok) {
           anyProviderSucceeded = true;
-          collectHiCnRawBatch(wyyPass1Early.list, wyyRawList, wyySeen);
+          collectHiCnRawBatch(secondPass1Early.list, rawMap[secondPlatform], seenMap[secondPlatform]);
+        } else if (secondPlatform === 'kuwo') {
+          if (!isHiCnUsable('kuwo')) kuwoDegraded = true;
         } else {
           wyyDegraded = true;
         }
       }
 
-      if (isHiCnUsable('kuwo')) {
-        let kuwoEval = await evaluateKuwoWithHydration({ prefetchTopUrl: true });
+      const tryPlatformPass = async (platform, pass1Ok) => {
+        if (!isHiCnUsable(platform)) return null;
+        const evaluatePlatform = async (prefetchTopUrl) =>
+          platform === 'kuwo'
+            ? evaluateKuwoWithHydration({ prefetchTopUrl })
+            : evaluateHiCnCandidates('wyy', wyyRawList, kuwoRawList);
 
-        if (kuwoEval.bestScore < earlyExitThreshold && passQueries.length > 1 && isHiCnUsable('kuwo')) {
-          const extraKuwo = await Promise.all(
-            passQueries.slice(1).map((q) => searchHiCnPlatform('kuwo', q, 12))
-          );
-          let addedKuwo = false;
-          for (const res of extraKuwo) {
-            if (res.ok) {
-              anyProviderSucceeded = true;
-              collectHiCnRawBatch(res.list, kuwoRawList, kuwoSeen);
-              addedKuwo = true;
-            } else if (!isHiCnUsable('kuwo')) {
-              kuwoDegraded = true;
-            }
-          }
-          if (addedKuwo) {
-            kuwoEval = await evaluateKuwoWithHydration({ prefetchTopUrl: true });
-          }
-        }
-
-        const kuwoWinner = await tryQualifiedHiCnPlatform('kuwo', kuwoEval.qualified);
-        if (kuwoWinner) return kuwoWinner;
-        if (!isHiCnUsable('kuwo')) kuwoDegraded = true;
-      }
-
-      const wyyPass1 = wyyPass1Early || (await wyyPass1Promise);
-      if (!wyyPass1Early) {
-        if (wyyPass1.ok) {
-          anyProviderSucceeded = true;
-          collectHiCnRawBatch(wyyPass1.list, wyyRawList, wyySeen);
-        } else {
-          wyyDegraded = true;
-        }
-      }
-
-      if (isHiCnUsable('wyy')) {
-        let wyyEval = evaluateHiCnCandidates('wyy', wyyRawList, kuwoRawList);
-
+        let evalRes = await evaluatePlatform(true);
+        const allowExtra = platform === 'kuwo' || pass1Ok;
         if (
-          wyyPass1.ok &&
-          wyyEval.bestScore < earlyExitThreshold &&
+          allowExtra &&
+          evalRes.bestScore < earlyExitThreshold &&
           passQueries.length > 1 &&
-          isHiCnUsable('wyy')
+          isHiCnUsable(platform)
         ) {
-          const extraWyy = await Promise.all(
-            passQueries.slice(1).map((q) => searchHiCnPlatform('wyy', q, 12))
+          const extraResults = await Promise.all(
+            passQueries.slice(1).map((q) => searchHiCnPlatform(platform, q, 12))
           );
-          let addedWyy = false;
-          for (const res of extraWyy) {
+          let added = false;
+          for (const res of extraResults) {
             if (res.ok) {
               anyProviderSucceeded = true;
-              collectHiCnRawBatch(res.list, wyyRawList, wyySeen);
-              addedWyy = true;
-            } else {
-              wyyDegraded = true;
+              collectHiCnRawBatch(res.list, rawMap[platform], seenMap[platform]);
+              added = true;
+            } else if (!isHiCnUsable(platform)) {
+              if (platform === 'kuwo') kuwoDegraded = true;
+              else wyyDegraded = true;
             }
           }
-          if (addedWyy) {
-            wyyEval = evaluateHiCnCandidates('wyy', wyyRawList, kuwoRawList);
+          if (added) {
+            evalRes = await evaluatePlatform(true);
           }
         }
 
-        const wyyWinner = await tryQualifiedHiCnPlatform('wyy', wyyEval.qualified);
-        if (wyyWinner) return wyyWinner;
-        if (!isHiCnUsable('wyy')) wyyDegraded = true;
-      }
-    }
+        const winner = await tryQualifiedHiCnPlatform(platform, evalRes.qualified);
+        if (winner) return winner;
+        if (!isHiCnUsable(platform)) {
+          if (platform === 'kuwo') kuwoDegraded = true;
+          else wyyDegraded = true;
+        }
+        return null;
+      };
 
-    // 2b. Fallback Provider A: NetEase Direct (vkeys/163-cloudsearch/gdstudio search + qijieya/gdstudio FLAC URL)
-    let qijieyaDegraded = isQijieyaInCooldown();
-    let gdstudioDegraded = isGdStudioInCooldown();
-    if (hasHealthyNeteaseDirectUrlProvider()) {
+      const firstWinner = await tryPlatformPass(firstPlatform, firstPass1.ok);
+      if (firstWinner) return firstWinner;
+
+      const secondPass1 = secondPass1Early || (await pass1PromiseMap[secondPlatform]);
+      if (!secondPass1Early) {
+        if (secondPass1.ok) {
+          anyProviderSucceeded = true;
+          collectHiCnRawBatch(secondPass1.list, rawMap[secondPlatform], seenMap[secondPlatform]);
+        } else if (secondPlatform === 'kuwo') {
+          if (!isHiCnUsable('kuwo')) kuwoDegraded = true;
+        } else {
+          wyyDegraded = true;
+        }
+      }
+
+      return tryPlatformPass(secondPlatform, secondPass1.ok);
+    };
+
+    const runNeteaseDirectSection = async () => {
+      if (!hasHealthyNeteaseDirectUrlProvider()) return null;
       const neQueries = [];
       const pushNe = (q) => {
         const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
@@ -2446,35 +2724,47 @@ export async function resolveHifiTrack({
             gdstudioDegraded = isGdStudioInCooldown();
             break;
           }
-          if (!isQijieyaInCooldown()) {
+          const tryQijieya = async () => {
+            if (isQijieyaInCooldown()) return null;
             const qjRes = await getQijieyaFlacUrl(cand.rawId);
             if (qjRes.ok) {
               const verified = await tryVerifyCandidate(cand, qjRes.url, 'wyy', score);
-              if (verified) return cacheMatchResult(verified);
+              if (verified) return verified;
             } else if (qjRes.transient) {
               hadTransientError = true;
               if (isQijieyaInCooldown()) qijieyaDegraded = true;
             }
-          }
-          if (!isGdStudioInCooldown()) {
+            return null;
+          };
+          const tryGdStudio = async () => {
+            if (isGdStudioInCooldown()) return null;
             const gdRes = await getGdStudioFlacUrl(cand.rawId, cand.duration || targetDur);
             if (gdRes.ok) {
               const verified = await tryVerifyCandidate(cand, gdRes.url, 'wyy', score);
-              if (verified) return cacheMatchResult(verified);
+              if (verified) return verified;
             } else if (gdRes.transient) {
               hadTransientError = true;
               if (isGdStudioInCooldown()) gdstudioDegraded = true;
             }
+            return null;
+          };
+          const preferGdStudio =
+            providerHealthState.preferredNeteaseUrlProvider === 'gdstudio' && !isGdStudioInCooldown();
+          const urlResolvers = preferGdStudio ? [tryGdStudio, tryQijieya] : [tryQijieya, tryGdStudio];
+          for (const tryResolver of urlResolvers) {
+            const verified = await tryResolver();
+            if (verified) return cacheMatchResult(verified);
           }
           if (!hasHealthyNeteaseDirectUrlProvider()) {
             break;
           }
         }
       }
-    }
+      return null;
+    };
 
-    // 3. Fallback Provider B: Monochrome (up to 3 query passes, fast-fail on error or cooldown)
-    if (isMonochromeEnabled()) {
+    const runMonochromeSection = async () => {
+      if (!isMonochromeEnabled()) return null;
       const monoQueries = [];
       const pushMono = (q) => {
         const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
@@ -2588,6 +2878,22 @@ export async function resolveHifiTrack({
           if (verified) return cacheMatchResult(verified);
         }
       }
+      return null;
+    };
+
+    const activePrimary = getActivePrimaryProvider();
+    const providerRunners =
+      activePrimary === 'netease_direct'
+        ? [() => runNeteaseDirectSection(), () => runHiCnSection('kuwo'), () => runMonochromeSection()]
+        : activePrimary === 'monochrome'
+        ? [() => runMonochromeSection(), () => runHiCnSection('kuwo'), () => runNeteaseDirectSection()]
+        : activePrimary === 'wyy'
+        ? [() => runHiCnSection('wyy'), () => runNeteaseDirectSection(), () => runMonochromeSection()]
+        : [() => runHiCnSection('kuwo'), () => runNeteaseDirectSection(), () => runMonochromeSection()];
+
+    for (const runProvider of providerRunners) {
+      const winner = await runProvider();
+      if (winner) return winner;
     }
 
     // 4. Preserve prior valid cached match if an album-upgrade re-query found no better candidate

@@ -71,6 +71,9 @@ export const api = {
   getMonochromeAlbum: (releaseId) =>
     fetchJson(`/api/monochrome/album?releaseId=${encodeURIComponent(releaseId)}`),
 
+  checkHifiHealth: (force = false) =>
+    fetchJson(force ? '/api/hifi/health?force=1' : '/api/hifi/health'),
+
   resolveHifiTrack: ({
     songId = null,
     title = '',

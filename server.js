@@ -28,6 +28,8 @@ import {
   ensureCachedFlac,
   serveFileWithRange,
   scheduleStartupCacheMaintenance,
+  checkFlacProvidersHealth,
+  getFlacProviderHealthSnapshot,
 } from './server/hifi.js';
 import { CHROME_130_UA, fetchWithTimeout } from './server/http.js';
 import { detectVisitorRegion } from './server/visitorGeo.js';
@@ -106,6 +108,7 @@ app.get('/api/health', (_req, res) => {
     pid: process.pid,
     service: 'mysongs',
     node: process.version,
+    hifiPrimaryProvider: getFlacProviderHealthSnapshot().primaryProvider,
   });
 });
 
@@ -335,6 +338,16 @@ app.get('/api/monochrome/album', async (req, res) => {
     res.json(results);
   } catch (err) {
     res.status(500).json({ error: err.message || 'Monochrome album fetch failed' });
+  }
+});
+
+app.get('/api/hifi/health', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const result = await checkFlacProvidersHealth({ force: req.query.force === '1' });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || 'Hi-Fi health check failed' });
   }
 });
 
@@ -828,6 +841,7 @@ const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const httpServer = app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
   scheduleStartupCacheMaintenance();
+  checkFlacProvidersHealth().catch(() => {});
 });
 
 let drainForceTimer = null;
