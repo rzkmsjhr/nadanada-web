@@ -1181,20 +1181,11 @@ export default function App() {
     setIsSearching(true);
     setSearchError(null);
     try {
-      let ytRes = [];
-      let monoRes = [];
-      if (type === 'video') {
-        ytRes = await api.searchYouTube(clean, 'video');
-      } else {
-        [ytRes, monoRes] = await Promise.all([
-          api.searchYouTube(clean, type).catch(() => []),
-          isHifiEnabled ? api.searchMonochrome(clean, type).catch(() => []) : Promise.resolve([]),
-        ]);
-      }
+      const ytRes = await api.searchYouTube(clean, type);
       if (searchRequestIdRef.current !== reqId) return;
       const seen = new Set();
       const merged = [];
-      for (const item of [...ytRes, ...monoRes]) {
+      for (const item of ytRes || []) {
         if (!item?.id || seen.has(String(item.id))) continue;
         seen.add(String(item.id));
         merged.push(prepareTrackThroughGateSync(item, isHifiEnabled));

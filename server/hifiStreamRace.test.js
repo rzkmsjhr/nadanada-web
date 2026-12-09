@@ -11,6 +11,7 @@ const ENV_KEYS = [
   'MAX_HIFI_CACHE_MB',
   'HIFI_CHUNK_IDLE_TIMEOUT_MS',
   'HIFI_COORDINATOR_STALL_MS',
+  'ENABLE_MONOCHROME',
   'R2_ENDPOINT',
   'R2_BUCKET',
   'R2_ACCESS_KEY_ID',
@@ -80,6 +81,7 @@ test('concurrent /hifi/stream requests with R2 enabled join active coordinator c
   const upstreamPort = upstreamServer.address().port;
 
   process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.ENABLE_MONOCHROME = '1';
   process.env.R2_ENDPOINT = `http://127.0.0.1:${r2Port}`;
   process.env.R2_BUCKET = 'test-bucket';
   process.env.R2_ACCESS_KEY_ID = 'test-key';
@@ -175,6 +177,7 @@ test('streamCoordinatorToResponse survives upstream stall + Range resume without
   const upstreamPort = upstreamServer.address().port;
 
   process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.ENABLE_MONOCHROME = '1';
   process.env.HIFI_CHUNK_IDLE_TIMEOUT_MS = '300';
   process.env.HIFI_COORDINATOR_STALL_MS = '650';
   delete process.env.R2_ENDPOINT;

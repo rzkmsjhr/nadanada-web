@@ -7,8 +7,10 @@ import path from 'node:path';
 
 test('WYY and Monochrome circuit breakers fast-fail degraded providers while healthy Kuwo still resolves', async () => {
   const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const prevEnableMono = process.env.ENABLE_MONOCHROME;
   const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-cb-'));
   process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.ENABLE_MONOCHROME = '1';
 
   let kuwoSearchCalls = 0;
   let wyySearchCalls = 0;
@@ -221,6 +223,8 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
     await new Promise((r) => mockUpstream.close(r));
     if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
     else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
+    else process.env.ENABLE_MONOCHROME = prevEnableMono;
     try {
       fs.rmSync(tmpCacheDir, { recursive: true, force: true });
     } catch {}
@@ -229,8 +233,10 @@ test('WYY and Monochrome circuit breakers fast-fail degraded providers while hea
 
 test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and Monochrome 502 opens breaker without looping', async () => {
   const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const prevEnableMono = process.env.ENABLE_MONOCHROME;
   const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-geturl-cb-'));
   process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.ENABLE_MONOCHROME = '1';
 
   let kuwoSearchCalls = 0;
   let kuwoAlbumInfoCalls = 0;
@@ -470,6 +476,8 @@ test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and 
     await new Promise((r) => mockServer.close(r));
     if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
     else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
+    else process.env.ENABLE_MONOCHROME = prevEnableMono;
     try {
       fs.rmSync(tmpCacheDir, { recursive: true, force: true });
     } catch {}
@@ -478,8 +486,10 @@ test('Kuwo getUrl code=-1 fast-fails without retries, trips getUrl breaker, and 
 
 test('NetEase Direct fallback (vkeys + 163.com detail + gdstudio FLAC) resolves cleanly and validates VIP previews', async () => {
   const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const prevEnableMono = process.env.ENABLE_MONOCHROME;
   const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-ne-direct-'));
   process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.ENABLE_MONOCHROME = '1';
 
   let vkeysCalls = 0;
   let detailCalls = 0;
@@ -719,6 +729,8 @@ test('NetEase Direct fallback (vkeys + 163.com detail + gdstudio FLAC) resolves 
     await new Promise((r) => mockServer.close(r));
     if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
     else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
+    else process.env.ENABLE_MONOCHROME = prevEnableMono;
     try {
       fs.rmSync(tmpCacheDir, { recursive: true, force: true });
     } catch {}
@@ -727,8 +739,10 @@ test('NetEase Direct fallback (vkeys + 163.com detail + gdstudio FLAC) resolves 
 
 test('Monochrome 401 SESSION_REQUIRED fast-fails on first track attempt and trips cooldown breaker', async () => {
   const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const prevEnableMono = process.env.ENABLE_MONOCHROME;
   const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-mono-401-cb-'));
   process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  process.env.ENABLE_MONOCHROME = '1';
 
   let monoTrackCalls = 0;
   let monoSearchCalls = 0;
@@ -830,6 +844,122 @@ test('Monochrome 401 SESSION_REQUIRED fast-fails on first track attempt and trip
     await new Promise((r) => mockServer.close(r));
     if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
     else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
+    else process.env.ENABLE_MONOCHROME = prevEnableMono;
+    try {
+      fs.rmSync(tmpCacheDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test('Monochrome is disabled by default for search/resolve while already-cached disk FLACs still play cleanly', async () => {
+  const prevCacheDir = process.env.HIFI_CACHE_DIR;
+  const prevEnableMono = process.env.ENABLE_MONOCHROME;
+  const tmpCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mysongs-mono-disabled-'));
+  process.env.HIFI_CACHE_DIR = tmpCacheDir;
+  delete process.env.ENABLE_MONOCHROME;
+
+  let monoCalls = 0;
+  const flacPayload = Buffer.alloc(300 * 1024, 0x62);
+  Buffer.from('fLaC\x00\x00\x00\x22\x10\x00\x10\x00\x00\x00\x00\x00').copy(flacPayload, 0);
+  const cachedMonoPath = path.join(tmpCacheDir, '123456789.flac');
+  fs.writeFileSync(cachedMonoPath, flacPayload);
+
+  const mockUpstream = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    if (reqUrl.pathname.startsWith('/mono/')) {
+      monoCalls += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'SESSION_REQUIRED' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 0, msg: 'ok', data: { list: [] } }));
+  });
+
+  await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+  const port = mockUpstream.address().port;
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith('https://flac.music.hi.cn/')) {
+      return origFetch(`http://127.0.0.1:${port}/hicn`, opts);
+    }
+    if (u.startsWith('https://api.vkeys.cn/') || u.startsWith('https://music-api.gdstudio.xyz/')) {
+      return new Response('down', { status: 503 });
+    }
+    if (u.startsWith('https://tracks.monochrome.st/')) {
+      const redirected = u.replace('https://tracks.monochrome.st/', `http://127.0.0.1:${port}/mono/`);
+      return origFetch(redirected, opts);
+    }
+    return origFetch(url, opts);
+  };
+
+  let appServer = null;
+  try {
+    const express = (await import('express')).default;
+    const {
+      isMonochromeEnabled,
+      searchMonochrome,
+      resolveHifiTrack,
+      handleHifiStream,
+      ensureCachedFlac,
+      resetProviderCircuitStateForTest,
+    } = await import(`./hifi.js?monodisabled=${Date.now()}`);
+    resetProviderCircuitStateForTest();
+
+    assert.equal(isMonochromeEnabled(), false);
+
+    const searchItems = await searchMonochrome('Test', 'song');
+    assert.deepEqual(searchItems, []);
+    assert.equal(monoCalls, 0);
+
+    const res = await resolveHifiTrack({
+      songId: 'mono_disabled_song',
+      title: 'Uncached Track',
+      channel: 'Some Artist',
+      duration: '3:20',
+      itemType: 'song',
+      mode: 'play',
+    });
+    assert.equal(res.matched, false);
+    assert.equal(res.degraded, true);
+    assert.equal(monoCalls, 0, 'Must make zero outbound Monochrome calls when disabled');
+
+    // Already-cached Monochrome track on disk must still play and ensureCachedFlac cleanly with 0 outbound calls
+    const cachedOut = await ensureCachedFlac('123456789');
+    assert.equal(cachedOut, cachedMonoPath);
+
+    const app = express();
+    app.get('/hifi/stream', handleHifiStream);
+    await new Promise((r) => {
+      appServer = app.listen(0, '127.0.0.1', r);
+    });
+    const appPort = appServer.address().port;
+
+    const fullRes = await origFetch(`http://127.0.0.1:${appPort}/hifi/stream?id=123456789`);
+    assert.equal(fullRes.status, 200);
+    const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+    assert.equal(fullBuf.length, flacPayload.length);
+
+    const rangeRes = await origFetch(`http://127.0.0.1:${appPort}/hifi/stream?id=123456789`, {
+      headers: { Range: 'bytes=0-1023' },
+    });
+    assert.equal(rangeRes.status, 206);
+    const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+    assert.equal(rangeBuf.length, 1024);
+    assert.equal(monoCalls, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    await Promise.all([
+      appServer ? new Promise((r) => appServer.close(r)) : Promise.resolve(),
+      new Promise((r) => mockUpstream.close(r)),
+    ]);
+    if (prevCacheDir === undefined) delete process.env.HIFI_CACHE_DIR;
+    else process.env.HIFI_CACHE_DIR = prevCacheDir;
+    if (prevEnableMono === undefined) delete process.env.ENABLE_MONOCHROME;
+    else process.env.ENABLE_MONOCHROME = prevEnableMono;
     try {
       fs.rmSync(tmpCacheDir, { recursive: true, force: true });
     } catch {}

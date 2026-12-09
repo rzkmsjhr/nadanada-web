@@ -241,6 +241,11 @@ async function paceMonochromeRequest() {
   }
 }
 
+export function isMonochromeEnabled() {
+  const raw = String(process.env.ENABLE_MONOCHROME || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
 function isMonochromeInCooldown() {
   return Date.now() < monochromePoolState.cooldownUntil;
 }
@@ -641,7 +646,7 @@ function isValidCachedFlacFile(filePath) {
 export async function searchMonochrome(query, searchType = 'song') {
   const clean = (query || '').trim();
   if (!clean) return [];
-  if (isMonochromeInCooldown()) return [];
+  if (!isMonochromeEnabled() || isMonochromeInCooldown()) return [];
   const headers = { 'User-Agent': CHROME_130_UA, Accept: 'application/json' };
 
   try {
@@ -780,7 +785,7 @@ async function fetchMonochromeReleaseTitle(releaseId) {
   if (monochromeReleaseInFlight.has(id)) {
     return monochromeReleaseInFlight.get(id);
   }
-  if (isMonochromeInCooldown()) return '';
+  if (!isMonochromeEnabled() || isMonochromeInCooldown()) return '';
 
   const job = (async () => {
     try {
@@ -829,7 +834,7 @@ function hasPlayableBacking(trackId) {
   const cachedPath = getCacheFilePath(trackId);
   if (fs.existsSync(cachedPath) && isValidCachedFlacFile(cachedPath)) return true;
   if (activeCoordinators.has(trackId)) return true;
-  if (!trackId.startsWith('kuwo_') && !trackId.startsWith('wyy_')) return true;
+  if (!trackId.startsWith('kuwo_') && !trackId.startsWith('wyy_')) return isMonochromeEnabled();
   let entry = directUrlCache.get(trackId);
   if (!entry || Date.now() - entry.ts >= DIRECT_URL_TTL_MS) {
     loadDirectUrlsFromDisk();
@@ -1362,6 +1367,7 @@ async function probeUpstreamFlacStream(trackId, directUrl = null) {
   }
 
   if (isMonochrome) {
+    if (!isMonochromeEnabled()) return { ok: false, isCached: false, transient: false };
     const avail = await waitForMonochromeAvailability();
     if (!avail) return { ok: false, isCached: false, transient: true };
     await paceMonochromeRequest();
@@ -1455,6 +1461,9 @@ async function probeUpstreamFlacStream(trackId, directUrl = null) {
 }
 
 async function fetchMonochromeRaw(query) {
+  if (!isMonochromeEnabled()) {
+    return { ok: false, data: null, error: 'Monochrome disabled', skippedByBreaker: true };
+  }
   const avail = await waitForMonochromeAvailability();
   if (!avail) return { ok: false, data: null, error: 'Monochrome in cooldown', skippedByBreaker: true };
   await paceMonochromeRequest();
@@ -2237,117 +2246,119 @@ export async function resolveHifiTrack({
     }
 
     // 3. Fallback Provider B: Monochrome (up to 3 query passes, fast-fail on error or cooldown)
-    const monoQueries = [];
-    const pushMono = (q) => {
-      const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
-      if (trimmed && !monoQueries.includes(trimmed)) monoQueries.push(trimmed);
-    };
-    pushMono(`${channelClean} ${cleanTitle}`);
-    pushMono(`${stripLatinDiacritics(channelClean)} ${stripLatinDiacritics(cleanTitle)}`);
-    for (const q of queries) pushMono(q);
+    if (isMonochromeEnabled()) {
+      const monoQueries = [];
+      const pushMono = (q) => {
+        const trimmed = String(q || '').replace(/\s+/g, ' ').trim();
+        if (trimmed && !monoQueries.includes(trimmed)) monoQueries.push(trimmed);
+      };
+      pushMono(`${channelClean} ${cleanTitle}`);
+      pushMono(`${stripLatinDiacritics(channelClean)} ${stripLatinDiacritics(cleanTitle)}`);
+      for (const q of queries) pushMono(q);
 
-    const monoSeen = new Set();
-    const monoQualified = [];
-    let monoBestScore = 0;
+      const monoSeen = new Set();
+      const monoQualified = [];
+      let monoBestScore = 0;
 
-    for (const mq of monoQueries.slice(0, 3)) {
-      const monoRes = await fetchMonochromeRaw(mq);
-      if (!monoRes.ok || !monoRes.data) {
-        monoDegraded = true;
-        break;
-      }
-      anyProviderSucceeded = true;
-
-      const tracks = monoRes.data.tracks || [];
-      const releaseMap = new Map((monoRes.data.releases || []).map((r) => [r.releaseId || r.id, r.title]));
-      for (const t of tracks) {
-        // Match Tauri instances.rs: tracks.monochrome.st/track/:id expects trackId (not recordingId)
-        const trackId = String(t.trackId || t.id || '').trim();
-        const streamTarget = trackId;
-        if (!streamTarget || monoSeen.has(streamTarget)) continue;
-
-        const artistStr =
-          t.artistNames?.filter(Boolean).join(', ') ||
-          t.artists?.map((a) => a.name || a.displayName).filter(Boolean).join(', ') ||
-          '';
-        const cand = {
-          id: streamTarget,
-          rawId: trackId || streamTarget,
-          title: t.title || '',
-          artist: artistStr,
-          album: t.album_title || releaseMap.get(t.releaseId) || '',
-          releaseId: String(t.releaseId || '').trim(),
-          duration: t.duration ? parseDurationToSecs(t.duration) : 0,
-          isrc: t.isrc || null,
-        };
-
-        const sc = scoreTrackCandidate({
-          targetTitle: cleanTitle,
-          targetArtist,
-          targetDurSecs: targetDur,
-          targetIsrc: isrc,
-          targetAlbum,
-          candId: cand.rawId,
-          candTitle: cand.title,
-          candArtist: cand.artist,
-          candDurSecs: cand.duration,
-          candIsrc: cand.isrc,
-          candAlbum: cand.album || null,
-          parsedMeta: meta,
-        });
-
-        if (sc >= 140) {
-          monoSeen.add(streamTarget);
-          if (sc > monoBestScore) monoBestScore = sc;
-          monoQualified.push({ cand, score: sc });
-        }
-      }
-      if (monoBestScore >= 170) break;
-    }
-
-    if (monoQualified.length > 0) {
-      monoQualified.sort(
-        (a, b) =>
-          b.score - a.score ||
-          durDistanceFromTarget(a.cand) - durDistanceFromTarget(b.cand) ||
-          parseNumericTrackId(a.cand.rawId) - parseNumericTrackId(b.cand.rawId)
-      );
-      let streamAttempts = 0;
-      for (const entry of monoQualified.slice(0, 4)) {
-        if (isMonochromeInCooldown() || streamAttempts >= 2) {
-          if (isMonochromeInCooldown()) monoDegraded = true;
-          break;
-        }
-        const { cand } = entry;
-        let { score } = entry;
-        if (!cand.album && cand.releaseId) {
-          const hydratedAlbum = await fetchMonochromeReleaseTitle(cand.releaseId);
-          if (hydratedAlbum) {
-            cand.album = hydratedAlbum;
-            score = scoreTrackCandidate({
-              targetTitle: cleanTitle,
-              targetArtist,
-              targetDurSecs: targetDur,
-              targetIsrc: isrc,
-              targetAlbum,
-              candId: cand.rawId,
-              candTitle: cand.title,
-              candArtist: cand.artist,
-              candDurSecs: cand.duration,
-              candIsrc: cand.isrc,
-              candAlbum: hydratedAlbum,
-              parsedMeta: meta,
-            });
-            if (score < 140) continue;
-          }
-        }
-        if (isMonochromeInCooldown()) {
+      for (const mq of monoQueries.slice(0, 3)) {
+        const monoRes = await fetchMonochromeRaw(mq);
+        if (!monoRes.ok || !monoRes.data) {
           monoDegraded = true;
           break;
         }
-        streamAttempts += 1;
-        const verified = await tryVerifyCandidate(cand, null, 'monochrome', score);
-        if (verified) return cacheMatchResult(verified);
+        anyProviderSucceeded = true;
+
+        const tracks = monoRes.data.tracks || [];
+        const releaseMap = new Map((monoRes.data.releases || []).map((r) => [r.releaseId || r.id, r.title]));
+        for (const t of tracks) {
+          // Match Tauri instances.rs: tracks.monochrome.st/track/:id expects trackId (not recordingId)
+          const trackId = String(t.trackId || t.id || '').trim();
+          const streamTarget = trackId;
+          if (!streamTarget || monoSeen.has(streamTarget)) continue;
+
+          const artistStr =
+            t.artistNames?.filter(Boolean).join(', ') ||
+            t.artists?.map((a) => a.name || a.displayName).filter(Boolean).join(', ') ||
+            '';
+          const cand = {
+            id: streamTarget,
+            rawId: trackId || streamTarget,
+            title: t.title || '',
+            artist: artistStr,
+            album: t.album_title || releaseMap.get(t.releaseId) || '',
+            releaseId: String(t.releaseId || '').trim(),
+            duration: t.duration ? parseDurationToSecs(t.duration) : 0,
+            isrc: t.isrc || null,
+          };
+
+          const sc = scoreTrackCandidate({
+            targetTitle: cleanTitle,
+            targetArtist,
+            targetDurSecs: targetDur,
+            targetIsrc: isrc,
+            targetAlbum,
+            candId: cand.rawId,
+            candTitle: cand.title,
+            candArtist: cand.artist,
+            candDurSecs: cand.duration,
+            candIsrc: cand.isrc,
+            candAlbum: cand.album || null,
+            parsedMeta: meta,
+          });
+
+          if (sc >= 140) {
+            monoSeen.add(streamTarget);
+            if (sc > monoBestScore) monoBestScore = sc;
+            monoQualified.push({ cand, score: sc });
+          }
+        }
+        if (monoBestScore >= 170) break;
+      }
+
+      if (monoQualified.length > 0) {
+        monoQualified.sort(
+          (a, b) =>
+            b.score - a.score ||
+            durDistanceFromTarget(a.cand) - durDistanceFromTarget(b.cand) ||
+            parseNumericTrackId(a.cand.rawId) - parseNumericTrackId(b.cand.rawId)
+        );
+        let streamAttempts = 0;
+        for (const entry of monoQualified.slice(0, 4)) {
+          if (isMonochromeInCooldown() || streamAttempts >= 2) {
+            if (isMonochromeInCooldown()) monoDegraded = true;
+            break;
+          }
+          const { cand } = entry;
+          let { score } = entry;
+          if (!cand.album && cand.releaseId) {
+            const hydratedAlbum = await fetchMonochromeReleaseTitle(cand.releaseId);
+            if (hydratedAlbum) {
+              cand.album = hydratedAlbum;
+              score = scoreTrackCandidate({
+                targetTitle: cleanTitle,
+                targetArtist,
+                targetDurSecs: targetDur,
+                targetIsrc: isrc,
+                targetAlbum,
+                candId: cand.rawId,
+                candTitle: cand.title,
+                candArtist: cand.artist,
+                candDurSecs: cand.duration,
+                candIsrc: cand.isrc,
+                candAlbum: hydratedAlbum,
+                parsedMeta: meta,
+              });
+              if (score < 140) continue;
+            }
+          }
+          if (isMonochromeInCooldown()) {
+            monoDegraded = true;
+            break;
+          }
+          streamAttempts += 1;
+          const verified = await tryVerifyCandidate(cand, null, 'monochrome', score);
+          if (verified) return cacheMatchResult(verified);
+        }
       }
     }
 
@@ -2376,11 +2387,10 @@ export async function resolveHifiTrack({
         kuwoDegraded ||
           wyyDegraded ||
           gdstudioDegraded ||
-          monoDegraded ||
           !isHiCnUsable('kuwo') ||
           !isHiCnUsable('wyy') ||
           isGdStudioInCooldown() ||
-          isMonochromeInCooldown()
+          (isMonochromeEnabled() && (monoDegraded || isMonochromeInCooldown()))
       );
       const missTtlMs = isDegraded ? UNMATCHED_DEGRADED_TTL_MS : UNMATCHED_TTL_MS;
       if (idKey) markUnmatchedCache(idKey, missTtlMs, isDegraded);
@@ -2504,7 +2514,7 @@ function startProgressiveDownload(trackId, { fromR2 = false } = {}) {
   }
 
   const isMonochrome = !fromR2 && !trackId.startsWith('kuwo_') && !trackId.startsWith('wyy_');
-  if (isMonochrome && isMonochromeInCooldown()) {
+  if (isMonochrome && (!isMonochromeEnabled() || isMonochromeInCooldown())) {
     return null;
   }
 
