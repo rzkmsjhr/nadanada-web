@@ -40,12 +40,13 @@ import {
   parseVideoMetadataForHifi,
 } from './server/ytStreamUtils.js';
 import { createResponseCache } from './server/responseCache.js';
+import { createJsonBodyParser, expressErrorHandler } from './server/httpMiddleware.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+const jsonBodyParser = createJsonBodyParser();
 
 const apiResponseCache = createResponseCache({ maxEntries: 600, defaultTtlMs: 10 * 60 * 1000 });
 
@@ -354,7 +355,7 @@ app.get('/api/hifi/health', async (req, res) => {
   }
 });
 
-app.post('/api/hifi/resolve', async (req, res) => {
+app.post('/api/hifi/resolve', jsonBodyParser, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const result = await resolveHifiTrack(req.body || {});
@@ -646,7 +647,7 @@ async function resolveVideoHifiFallback(videoId) {
   return job;
 }
 
-app.post('/api/audio-stream/prepare', async (req, res) => {
+app.post('/api/audio-stream/prepare', jsonBodyParser, async (req, res) => {
   const videoId = String(req.body?.videoId || '').trim();
   if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
     return res.status(400).json({ error: 'Invalid videoId' });
@@ -839,6 +840,8 @@ if (fs.existsSync(distDir)) {
     res.sendFile(path.join(distDir, 'index.html'));
   });
 }
+
+app.use(expressErrorHandler);
 
 const PORT = Number(process.env.PORT || process.env.SERVER_PORT || 3000);
 const httpServer = app.listen(PORT, '0.0.0.0', () => {
