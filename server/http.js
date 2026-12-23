@@ -1,5 +1,5 @@
 export const YTM_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 export const YT_HTML_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36';
 export const CHROME_130_UA =
@@ -9,7 +9,7 @@ export const LRCLIB_UA = 'NadaNada/1.0.0 (https://github.com/rzkmsjhr/nadanada)'
 export const YTM_CONTEXT = {
   client: {
     clientName: 'WEB_REMIX',
-    clientVersion: '1.20240101.01.00',
+    clientVersion: '1.20261213.16.00',
     hl: 'en',
     gl: 'US',
   },
@@ -89,7 +89,12 @@ async function isRelayHostNotAllowedResponse(res) {
 }
 
 export async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
-  const { signal: externalSignal, bypassRelay: _ignored, ...restOptions } = options || {};
+  const {
+    signal: externalSignal,
+    bypassRelay: _ignored,
+    retryRelayOn403 = false,
+    ...restOptions
+  } = options || {};
   const startedAt = Date.now();
 
   if (isRelayEligible(url, options)) {
@@ -114,7 +119,11 @@ export async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
         headers: relayHeaders,
         signal: relayTimer.signal,
       });
-      if (!isRelayRetryableStatus(relayRes.status) && !(await isRelayHostNotAllowedResponse(relayRes))) {
+      const shouldFallback =
+        isRelayRetryableStatus(relayRes.status) ||
+        (retryRelayOn403 && relayRes.status === 403) ||
+        (await isRelayHostNotAllowedResponse(relayRes));
+      if (!shouldFallback) {
         return relayRes;
       }
       await relayRes.body?.cancel?.();

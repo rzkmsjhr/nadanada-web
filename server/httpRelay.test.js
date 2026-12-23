@@ -189,3 +189,44 @@ test('RELAY_ALLOWED_HOSTS includes NetEase Direct & Kuwo album hosts and falls b
         restoreRelayEnv(saved);
     }
 });
+
+test('fetchWithTimeout retries direct URL on relay 403 when retryRelayOn403 is true', async () => {
+    const saved = snapshotRelayEnv();
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+
+    try {
+        process.env.UPSTREAM_RELAY_URLS = 'https://relay.workers.dev';
+        process.env.UPSTREAM_RELAY_SECRET = 'sec';
+
+        globalThis.fetch = async (url, opts = {}) => {
+            const u = String(url);
+            calls.push({ url: u, hasRetryFlag: Object.prototype.hasOwnProperty.call(opts, 'retryRelayOn403') });
+            if (u === 'https://relay.workers.dev/relay') {
+                return new Response(JSON.stringify({ error: 'Forbidden from worker IP' }), {
+                    status: 403,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(JSON.stringify({ directOk: true }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        };
+
+        const res = await fetchWithTimeout(
+            'https://music.youtube.com/youtubei/v1/search?prettyPrint=false',
+            { method: 'POST', retryRelayOn403: true, body: '{}' },
+            3000
+        );
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { directOk: true });
+        assert.deepEqual(calls, [
+            { url: 'https://relay.workers.dev/relay', hasRetryFlag: false },
+            { url: 'https://music.youtube.com/youtubei/v1/search?prettyPrint=false', hasRetryFlag: false },
+        ]);
+    } finally {
+        globalThis.fetch = originalFetch;
+        restoreRelayEnv(saved);
+    }
+});
